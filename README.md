@@ -1,0 +1,101 @@
+<img src="assets/port22.png" alt="PORT22" width="80">
+
+# PORT22 for Windows
+
+Move files between your PC and an SFTP server, see what differs before you copy, and follow every transfer on a live graph. Based on [PORT22 for Chromebook and Linux](https://github.com/smartdevuk/PORT22).
+
+**[Download the Windows x64 installer](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.0/PORT22-1.0.0-windows-x64-setup.exe)** · [Portable ZIP](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.0/PORT22-1.0.0-windows-x64-portable.zip) · [SHA-256 checksums](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.0/SHA256SUMS.txt)
+
+![PORT22 downloading a folder on Windows. The two file panes stay visible above the throughput graph, then the Transfers view shows the individual files.](docs/media/transfer.gif)
+
+[Watch the recording in MP4](https://github.com/smartdevuk/PORT22-Windows/raw/refs/heads/main/docs/media/transfer.mp4) · [Workspace screenshot](docs/media/workspace.png) · [Transfers screenshot](docs/media/transfers.png)
+
+The recording uses a local test server with varying read delays. The graph and progress bars show real SFTP activity. Speeds on your connection will vary.
+
+## Install
+
+Use an x64 PC running Windows 10 or 11. Python and Qt are included. This release is unsigned, so Windows may show an unknown publisher warning. Download from [Releases](https://github.com/smartdevuk/PORT22-Windows/releases) and check the file against the published SHA-256 value.
+
+- **Installer** — Close PORT22, run the setup file and follow the prompts. The installer adds PORT22 to your Start menu and offers a desktop shortcut. It installs under `%LOCALAPPDATA%\Programs\PORT22` for your Windows account.
+- **Portable ZIP** — Extract the entire ZIP and open `PORT22\PORT22.exe`. Keep the supporting files beside it. Both versions use the same per-user settings.
+- **Uninstall** — Remove PORT22 from Windows Settings → Apps. Your saved connections, bookmarks, host keys and transfer history stay in `%LOCALAPPDATA%\PORT22`.
+
+## Connect
+
+1. Choose **New connection**. Enter a name, hostname or IP address, username and port. The default port is 22.
+2. Choose a sign-in method below. Optionally enter a remote folder such as `/var/www`. Otherwise PORT22 opens the last remote folder for that connection, starting with the server home.
+3. Click **Save and connect**. On the first connection, compare the SHA-256 fingerprint with a trusted server console or administrator before accepting it. A changed host key blocks the connection. Verify the change independently before updating the corresponding entry in `%LOCALAPPDATA%\PORT22\known_hosts`.
+
+| Sign-in method | What to do |
+| --- | --- |
+| SSH private key | Browse to an OpenSSH or PEM private key. Ed25519, RSA and ECDSA are supported. Encrypted keys prompt for their passphrase. |
+| SSH agent | Load the key in PuTTY Pageant or the Windows OpenSSH agent. Pageant takes priority when running. For a PuTTY `.ppk` file, use **Add Key** in Pageant or export an OpenSSH key using PuTTYgen. |
+| Password | Enter the password when you connect. The password stays in memory during the session for reconnects. |
+
+Settings include hostnames, usernames, file paths and the selected key path. PORT22 does not save passwords, passphrases or the contents of private keys.
+
+[![Saved server list with search and connection options](docs/media/connections.png)](docs/media/connections.png)
+
+## Work with files
+
+- **Choose both folders.** Use the folder button beside the local address to pick a drive or folder. Enter a path and press Enter to open it. An unconfirmed path blocks transfers between panes. Press Esc to cancel the edit.
+- **Bookmark the pair.** Press Ctrl+D and give both folders one name. Reopen the pair from **Bookmarks** for that connection.
+- **Check differences.** Choose **Differences** to show entries unique to either side, type mismatches and files with different sizes or modification times. The comparison uses exact names, works one level at a time and leaves both paths unchanged. Matching metadata cannot prove identical content.
+- **Copy.** Select files or folders and choose **Upload** or **Download**. You can drag between panes, or drop files from File Explorer on the remote pane to upload into the open remote folder. Double-clicking a file queues it. Double-clicking a folder opens it.
+- **Manage.** Right-click to create a folder, rename an item, copy full paths or open the local folder in Explorer. **Permissions** changes Unix permissions for selected remote items.
+- **Choose how to handle duplicates.** The default skips just this file. **Keep both** suggests a numbered copy. You can also overwrite based on size or modification time and remember the rule for a batch or session. Closing the prompt pauses the batch.
+- **Copy a tree.** Empty folders and dotfiles are included even when dotfiles are hidden. Existing directories merge and extra destination files stay in place. Links, junctions and special files are skipped. Windows-incompatible names and conflicting case variants are reported so you can rename them.
+
+## Monitor and recover
+
+The 12-second graph shows aggregate payload throughput, peak rate and direction. After a batch stops, the reading changes to its average. Retries count toward throughput. **Transfers** shows individual files and up to 256 recent starts. **Preferences** lets you turn off animation and change the number of simultaneous files from one to eight. Four is the default.
+
+PORT22 runs one batch at a time on one server. It starts copying as it discovers files. Totals can grow during a folder scan. Copies are staged beside the destination, checked for expected length and source changes, then renamed. Replacing a remote file requires the server's POSIX rename extension. Unsupported replacement fails with the previous file still in place.
+
+If a connection drops, PORT22 retries transient errors. After restarting the app, reconnect to the same server and select **Transfers → Resume batch**. Completed files stay completed. A partial file starts again from byte zero. **Failed transfers only** filters batches with errors. **Details** shows failed paths, and **Retry failed** requeues failed entries. **Queue** lets you find and remove waiting items. Clearing completed history leaves files in place.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Connections / Workspace / Transfers |
+| Ctrl+N / Ctrl+D | New connection / bookmark the current folder pair |
+| Ctrl+F / Ctrl+L | Filter the focused pane / edit its path |
+| Ctrl+H | Show or hide dotfiles |
+| Ctrl+Shift+N / F2 | Create a folder / rename the selection |
+| F5 / Alt+Up | Refresh / go to parent folder |
+| Enter / Ctrl+C in a file list | Open a folder or queue a transfer / copy selected paths |
+
+## Develop and test
+
+From the repository root in PowerShell with x64 Python 3.12 installed, run
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe port22\app.py
+```
+
+Run the test suite with the Windows Qt backend. The integration tests use a disposable server on 127.0.0.1, generated keys and temporary folders. The SSH agent is simulated. Forced disconnects can print expected socket reset messages.
+
+```powershell
+$env:QT_QPA_PLATFORM = 'windows'
+$env:PORT22_TEST_FILES = '1000'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p '*_test.py' -v
+```
+
+Build the executable, installer, ZIP and checksums in `dist\`. The build downloads and verifies a pinned NSIS archive on first use. Package verification requires 7-Zip and checks the extracted installer without installing it.
+
+```powershell
+.\build.ps1
+.\.venv\Scripts\python.exe packaging\verify.py
+.\.venv\Scripts\python.exe packaging\test_bundle.py
+```
+
+The last command runs six loopback checks using the transfer and connection modules embedded in the locally built executable, with the build environment's Python and libraries. Only use it on a trusted build.
+
+See [the client comparison and test results](docs/client-comparison.md) for how FileZilla, WinSCP and Cyberduck informed the Windows version.
+
+## Credits and licences
+
+Adapted from [smartdevuk/PORT22 at a87fa35](https://github.com/smartdevuk/PORT22/tree/a87fa3549bc62029e1427134192fd6cb26d02c98). The PORT22 source retains its [MIT licence](LICENSE). The combined application includes [PyQt5 under the GNU GPL v3](https://www.riverbankcomputing.com/software/pyqt/intro). The packages include the application source, build scripts and third-party notices in `Source.zip` and `Licenses\`.

@@ -13,14 +13,13 @@ from pathlib import Path
 from conflicts import POLICIES, ConflictRules
 from connection import Session, describe, load_key
 from dialogs import ConflictDialog, PermissionDialog, QueueDialog
+from preferences import Preferences
 from PyQt5.QtCore import QLockFile, QObject, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
     QDialog,
-    QDialogButtonBox,
-    QFormLayout,
     QHBoxLayout,
     QInputDialog,
     QLineEdit,
@@ -31,7 +30,6 @@ from PyQt5.QtWidgets import (
     QScrollArea,
     QShortcut,
     QSizePolicy,
-    QSpinBox,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -40,6 +38,7 @@ from PyQt5.QtWidgets import (
 from store import Store, data_dir
 from telemetry import FileLanes, Monitor, Throughput
 from transfer import Batch, Endpoint, kind, safe_name, windows_name
+from updates import VERSION
 from visual import BG, LILAC, STYLES, SignalArt, button, frame, icon, label
 from widgets import Pane, ProfileDialog, compare_entries, download_dir, fmt
 
@@ -178,6 +177,11 @@ class Window(QMainWindow):
         self.bookmarks.hide()
         v.addWidget(self.bookmarks)
         v.addStretch()
+        self.update_button = button(
+            "Update available", self.preferences, "down", "download"
+        )
+        self.update_button.hide()
+        v.addWidget(self.update_button)
         self.pref_button = button("Preferences", self.preferences, "settings", "nav")
         v.addWidget(self.pref_button)
         self.status = label("○  Disconnected", "micro")
@@ -307,6 +311,9 @@ class Window(QMainWindow):
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.show_page(1))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.show_page(2))
         QShortcut(QKeySequence("Ctrl+D"), self, activated=self.save_pair)
+        self.prefs = Preferences(self)
+        if self.settings.get("check_updates", False):
+            self.prefs.start_check()
         self.tick()
 
     def resizeEvent(self, event):
@@ -321,8 +328,15 @@ class Window(QMainWindow):
         self.brand_text.setVisible(not compact)
         self.status.setVisible(not compact)
         for obj, name in zip(
-            [*self.nav, self.pref_button, self.bookmarks],
-            ["Connections", "Workspace", "Transfers", "Preferences", "Bookmarks"],
+            [*self.nav, self.pref_button, self.bookmarks, self.update_button],
+            [
+                "Connections",
+                "Workspace",
+                "Transfers",
+                "Preferences",
+                "Bookmarks",
+                "Update available",
+            ],
         ):
             obj.setText("" if compact else name)
             obj.setToolTip(name)
@@ -474,7 +488,7 @@ class Window(QMainWindow):
         self.saved_foot.setText(
             "Connecting…"
             if self.connecting
-            else f"PORT22   /   1.0.0     ·     {self.settings.get('parallel', 4)} parallel transfers"
+            else f"PORT22   /   {VERSION}     ·     {self.settings.get('parallel', 4)} parallel transfers"
         )
 
     def unfinished(self, p):
@@ -1057,36 +1071,10 @@ class Window(QMainWindow):
         return text
 
     def preferences(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Preferences")
-        l = QVBoxLayout(dlg)
-        l.setContentsMargins(22, 20, 22, 20)
-        l.setSpacing(12)
-        l.addWidget(label("Transfer preferences", "h2"))
-        f = QFormLayout()
-        n = QSpinBox()
-        n.setRange(1, 8)
-        n.setValue(self.settings.get("parallel", 4))
-        f.addRow("Simultaneous files", n)
-        motion = QCheckBox("Animate live graphs and file progress")
-        motion.setChecked(self.settings.get("motion", True))
-        f.addRow("", motion)
-        l.addLayout(f)
-        hint = label(
-            "Applies to the next batch. Pause and resume an active batch to change its limit.",
-            "muted",
-        )
-        hint.setWordWrap(True)
-        l.addWidget(hint)
-        box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        box.accepted.connect(dlg.accept)
-        box.rejected.connect(dlg.reject)
-        l.addWidget(box)
-        if dlg.exec_():
-            self.settings["parallel"] = n.value()
-            self.store.save("settings", "parallel", n.value())
-            self.settings["motion"] = motion.isChecked()
-            self.store.save("settings", "motion", motion.isChecked())
+        if self.prefs.edit():
+            if self.prefs.launched:
+                self.close()
+                return
             self.tick()
             self.draw_profiles()
             self.draw_queue()
@@ -1386,6 +1374,7 @@ class Window(QMainWindow):
             QTimer.singleShot(200, self.close)
             return
         self.closing = True
+        self.prefs.discard()
         if self.session:
             self.session.close()
         event.accept()
@@ -1399,6 +1388,7 @@ def application():
     )
     app = QApplication(["port22", *sys.argv[1:]])
     app.setApplicationName("port22")
+    app.setApplicationVersion(VERSION)
     app.setApplicationDisplayName("PORT22")
     app.setDesktopFileName("port22")
     app.setStyle("Fusion")

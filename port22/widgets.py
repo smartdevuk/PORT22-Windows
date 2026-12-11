@@ -85,7 +85,7 @@ class ProfileDialog(QDialog):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.key = QLineEdit(self.profile.get("key", ""))
-        self.key.setPlaceholderText("OpenSSH or PEM file")
+        self.key.setPlaceholderText("PuTTY (.ppk), OpenSSH or PEM")
         row.addWidget(self.key, 1)
         browse = button("Browse…", self.pick)
         row.addWidget(browse)
@@ -107,10 +107,11 @@ class ProfileDialog(QDialog):
             for control in (form.labelForField(row), self.key, browse):
                 control.setVisible(method == "key")
             tip.setText(
-                "For a .ppk file, choose Add Key in Pageant before connecting. "
-                "PORT22 uses Pageant first, then Windows OpenSSH if Pageant is closed."
-                if method == "agent"
-                else "Passwords and passphrases are never saved."
+                {
+                    "key": "Choose your .ppk, OpenSSH or PEM file. Only encrypted keys need a passphrase.",
+                    "agent": "Use a key already loaded in Pageant or Windows OpenSSH. To browse for a .ppk file, choose SSH private key.",
+                    "password": "PORT22 asks when you connect and never saves your password.",
+                }[method]
             )
             self.error.hide()
 
@@ -136,6 +137,7 @@ class ProfileDialog(QDialog):
             self,
             "Choose your SSH private key",
             str(start if start.exists() else Path.home()),
+            "All key files (*);;PuTTY keys (*.ppk);;PEM keys (*.pem)",
         )
         if path:
             self.key.setText(os.path.normpath(path))
@@ -160,11 +162,6 @@ class ProfileDialog(QDialog):
         elif auth == "key" and not os.path.isfile(p["key"]):
             msg = (
                 "Choose a private key file or switch to password or SSH agent sign-in."
-            )
-        elif p["key"].lower().endswith(".ppk"):
-            msg = (
-                "In Pageant, use Add Key to load this .ppk, then select SSH agent above. "
-                "You can also export an OpenSSH key with PuTTYgen."
             )
         else:
             self.profile.update(p)

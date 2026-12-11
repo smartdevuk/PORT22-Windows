@@ -4,7 +4,7 @@
 
 Move files between your PC and an SFTP server, see what differs before you copy, and follow every transfer on a live graph. Based on [PORT22 for Chromebook and Linux](https://github.com/smartdevuk/PORT22).
 
-**[Download the Windows x64 installer](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.0/PORT22-1.0.0-windows-x64-setup.exe)** · [Portable ZIP](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.0/PORT22-1.0.0-windows-x64-portable.zip) · [SHA-256 checksums](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.0/SHA256SUMS.txt)
+**[Download the Windows x64 installer](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.1/PORT22-1.0.1-windows-x64-setup.exe)** · [Portable ZIP](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.1/PORT22-1.0.1-windows-x64-portable.zip) · [SHA-256 checksums](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.1/SHA256SUMS.txt)
 
 ![PORT22 downloading a folder on Windows. The two file panes stay visible above the throughput graph, then the Transfers view shows the individual files.](docs/media/transfer.gif)
 
@@ -20,7 +20,17 @@ Use an x64 PC running Windows 10 or 11. Python and Qt are included. This release
 - **Portable ZIP** — Extract the entire ZIP and open `PORT22\PORT22.exe`. Keep the supporting files beside it. Both versions use the same per-user settings.
 - **Uninstall** — Remove PORT22 from Windows Settings → Apps. Your saved connections, bookmarks, host keys and transfer history stay in `%LOCALAPPDATA%\PORT22`.
 
+## Updates
+
+Open **Preferences → Check for updates** to compare your version with the [latest stable GitHub release](https://github.com/smartdevuk/PORT22-Windows/releases/latest). To check on launch, tick **Check for updates when PORT22 starts** and click **Save**. This is off by default. A newer version adds **Update available** to the sidebar. Checking sends no connection profiles, keys or transfer history to GitHub.
+
+Choose **Download update** to get the Windows x64 installer. PORT22 verifies its size and SHA-256 against the GitHub release. Finish or pause transfers, then select **Close and install** and confirm. Follow the installer prompts to keep using your saved connections. For a portable copy, choose **Release notes** and extract the new ZIP to a fresh folder.
+
+![Update settings in Preferences](docs/media/preferences.png)
+
 ## Connect
+
+**Using a PuTTY key?** In version 1.0.1 or later, leave **SSH private key** selected, click **Browse**, choose the `.ppk` file and click **Save and connect**. PORT22 reads the key in memory and prompts for its passphrase only if encrypted. No conversion or agent setup is needed. To upgrade from 1.0.0, close PORT22 and run the new installer. Your saved profiles are preserved.
 
 1. Choose **New connection**. Enter a name, hostname or IP address, username and port. The default port is 22.
 2. Choose a sign-in method below. Optionally enter a remote folder such as `/var/www`. Otherwise PORT22 opens the last remote folder for that connection, starting with the server home.
@@ -28,8 +38,8 @@ Use an x64 PC running Windows 10 or 11. Python and Qt are included. This release
 
 | Sign-in method | What to do |
 | --- | --- |
-| SSH private key | Browse to an OpenSSH or PEM private key. Ed25519, RSA and ECDSA are supported. Encrypted keys prompt for their passphrase. |
-| SSH agent | Load the key in PuTTY Pageant or the Windows OpenSSH agent. Pageant takes priority when running. For a PuTTY `.ppk` file, use **Add Key** in Pageant or export an OpenSSH key using PuTTYgen. |
+| SSH private key | Browse to a [PuTTY PPK v2 or v3](https://www.puttyssh.org/0.83/htmldoc/AppendixC.html), OpenSSH or PEM private key. Ed25519, RSA and ECDSA are supported. |
+| SSH agent | Use a key already loaded in PuTTY Pageant or the Windows OpenSSH agent. Pageant takes priority when running. |
 | Password | Enter the password when you connect. The password stays in memory during the session for reconnects. |
 
 Settings include hostnames, usernames, file paths and the selected key path. PORT22 does not save passwords, passphrases or the contents of private keys.
@@ -92,7 +102,7 @@ Build the executable, installer, ZIP and checksums in `dist\`. The build downloa
 .\.venv\Scripts\python.exe packaging\test_bundle.py
 ```
 
-The last command runs six loopback checks using the transfer and connection modules embedded in the locally built executable, with the build environment's Python and libraries. Only use it on a trusted build.
+The last command exercises the connection, PuTTY key reader, updater, user interface and transfer modules embedded in the locally built executable, with the build environment's Python and libraries. It includes a complete key selection and download using a disposable encrypted PPK file. Update tests simulate GitHub responses and the installer launch. Only use it on a trusted build.
 
 See [the client comparison and test results](docs/client-comparison.md) for how FileZilla, WinSCP and Cyberduck informed the Windows version.
 

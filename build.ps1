@@ -1,7 +1,6 @@
 #Requires -Version 5.1
 # Run after installing requirements.txt in .venv with a 64-bit Windows Python.
 $ErrorActionPreference = 'Stop'
-$version = '1.0.0'
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $previousCache = $env:PYINSTALLER_CONFIG_DIR
 
@@ -10,6 +9,8 @@ try {
     if (!(Test-Path -LiteralPath $python)) {
         throw 'Create .venv and install requirements.txt before building.'
     }
+    $version = & $python -c "from port22.updates import VERSION; print(VERSION)"
+    if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version.' }
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $PSScriptRoot 'build\cache'
     $nsis = '.tools\nsis-3.12\makensis.exe'
     if (!(Test-Path -LiteralPath $nsis)) {

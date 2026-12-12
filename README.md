@@ -8,9 +8,16 @@ Move files between your PC and an SFTP server, see what differs before you copy,
 
 ![Two live connection tabs, a transfer graph and individual file progress while downloading folders](docs/media/workspace.png)
 
-[All transfers](docs/media/transfers.png) · [File details](docs/media/details.png) · [Original Windows demo](https://github.com/smartdevuk/PORT22-Windows/raw/refs/heads/main/docs/media/transfer.mp4)
+[Watch the 13-second demo](https://github.com/smartdevuk/PORT22-Windows/raw/refs/heads/main/docs/media/transfer.mp4) · [All transfers](docs/media/transfers.png) · [File details](docs/media/details.png)
 
-The workspace screenshots show real transfers over two SSH connections to a local test server. Speeds on your connection will vary.
+<details>
+<summary>See two tabs downloading at once, resizing and switching between live transfers</summary>
+
+![PORT22 switching tabs, widening the activity panel and monitoring each batch](docs/media/transfer.gif)
+
+</details>
+
+The workspace screenshots and demo show real transfers over two SSH connections to a local test server. Speeds on your connection will vary.
 
 ## Install
 
@@ -71,6 +78,8 @@ When two tabs target the same file, one waits and checks the destination again b
 - **Resize panels.** Drag the grips between the panes, graph, activity list and queue. PORT22 remembers the proportions. Double-click a grip to reset it, or use **Activity** to hide the graph and file list while browsing.
 - **Watch another transfer.** Open **Transfers** for all tabs. Choose a connection above the graph or click **Watch** beside its running batch.
 - **Find a file.** Choose **Details** on a batch and search by file or folder name. Switch between active, waiting, completed, skipped, failed, removed or all items. Select a failed row to see the error.
+
+![Both running batches with live speed, remaining time, destination and controls](docs/media/transfers.png)
 
 ![Transfer details showing folder discovery and several active files using sample data](docs/media/details.png)
 

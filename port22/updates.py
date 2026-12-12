@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 RELEASES = "https://github.com/smartdevuk/PORT22-Windows/releases"
 LATEST = "https://api.github.com/repos/smartdevuk/PORT22-Windows/releases/latest"
 _VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")

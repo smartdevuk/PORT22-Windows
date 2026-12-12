@@ -3,6 +3,7 @@
 import concurrent.futures as futures
 import contextlib
 import errno
+import ntpath
 import os
 import posixpath
 import re
@@ -90,10 +91,46 @@ def remove_interrupted(dst, temp, stop):
             stop.wait(delay)
 
 
+# All open tabs share this registry. Only identical destinations contend, and
+# the condition itself is never held during I/O or a conflict prompt.
+_destinations = set()
+_available = threading.Condition()
+
+
+def _destination_key(path, profile):
+    if profile is None:
+        return ("local", ntpath.normpath(path).upper())
+    return (
+        profile["host"].casefold().rstrip("."),
+        int(profile["port"]),
+        posixpath.normpath(path),
+    )
+
+
 class Endpoint:
-    def __init__(self, sftp=None):
+    def __init__(self, sftp=None, profile=None):
         self.sftp = sftp
+        self.profile = profile
         self.path = posixpath if sftp else os.path
+
+    @contextlib.contextmanager
+    def reserve(self, path, stop, *, wait=True):
+        key = _destination_key(path, self.profile)
+        with _available:
+            while key in _destinations and wait:
+                check(stop)
+                _available.wait(0.15)
+            check(stop)
+            acquired = key not in _destinations
+            if acquired:
+                _destinations.add(key)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with _available:
+                    _destinations.remove(key)
+                    _available.notify_all()
 
     def paths(self, root, rel):
         # Relative queue paths use "/" in both directions. A backslash or
@@ -180,16 +217,19 @@ def publish_copy(dst, temp, destination, stop):
         if not dst.sftp:
             windows_name(candidate)
         path = dst.path.join(folder, candidate)
-        if dst.existing(path) is not None:
-            continue
-        check(stop)
-        try:
-            dst.commit(temp, path, False)
-            return
-        except OSError:
-            # SFTP servers often report an existing name as a generic failure.
-            if dst.existing(temp) is None or dst.existing(path) is None:
-                raise
+        # Never wait on a second reservation. Another tab may be writing this
+        # numbered name directly before it appears in the directory listing.
+        with dst.reserve(path, stop, wait=False) as free:
+            if not free or dst.existing(path) is not None:
+                continue
+            check(stop)
+            try:
+                dst.commit(temp, path, False)
+                return
+            except OSError:
+                # SFTP servers often report an existing name as a generic failure.
+                if dst.existing(temp) is None or dst.existing(path) is None:
+                    raise
     raise FileExistsError("No free numbered name found. Rename the file and retry.")
 
 
@@ -333,13 +373,16 @@ class Batch:
     scan_limit = 5
 
     def __init__(self, store, session, job, limit, conflicts=None):
-        self.store, self.session, self.job, self.limit = store, session, job, limit
+        self.store, self.session, self.job = store, session, job
+        self.limit = max(1, min(20, limit))
         self.stop = threading.Event()
         self.lock = threading.Lock()
-        # Cap channels per batch so browsing has headroom on the usual 10-session server.
-        self.worker_count = min(9, self.limit + self.scan_limit)
+        # Share one SSH transport between scanners and file workers. At the
+        # default eight files, keep room to browse on a ten-channel server.
+        self.worker_count = max(self.limit, min(9, self.limit + self.scan_limit))
         self.schedule = threading.Condition()
         self.scanning = self.copying = 0
+        self._folders = {}
         self.active = {}
         self.recent = OrderedDict()
         self.conflicts = conflicts
@@ -362,6 +405,10 @@ class Batch:
     def activity(self):
         with self.lock:
             return self.recent.copy()
+
+    def scanning_folder(self):
+        with self.lock:
+            return next(reversed(self._folders.values()), None)
 
     def decide(self, path, source, target):
         if self.conflicts:
@@ -447,18 +494,24 @@ class Batch:
                 raise ValueError(
                     f"Windows treats this name as {collision!r}. Rename one on the server."
                 )
-        remote = Endpoint(self.channel())
+        remote = Endpoint(self.channel(), self.session.profile)
         if download:
             source, dest = remote, local
             srcpath, dstpath = posixpath.join(self.job["src"], rel), local_path
         else:
             source, dest = local, remote
             srcpath, dstpath = local_path, posixpath.join(self.job["dst"], rel)
-        info = source.inspect_path(self.job["src"], rel)
-        if info is None:
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), srcpath)
-        target = dest.inspect_path(self.job["dst"], rel)
-        if item["kind"] == "folder":
+        # Recheck both paths after any earlier tab has finished its copy.
+        # Reserve folder creation only, so separate trees can merge in parallel.
+        with dest.reserve(dstpath, self.stop):
+            info = source.inspect_path(self.job["src"], rel)
+            if info is None:
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), srcpath
+                )
+            target = dest.inspect_path(self.job["dst"], rel)
+            if item["kind"] != "folder":
+                return self.copy(item, source, dest, srcpath, dstpath, info, target)
             if kind(info) != "folder":
                 raise ValueError("The selected folder changed type.")
             if target is None:
@@ -467,7 +520,10 @@ class Batch:
                 if not self.decide(rel, info, target):
                     return "skipped"
                 raise ValueError("A folder cannot replace a file or symbolic link.")
-            return self.discover(source, srcpath, rel)
+        return self.discover(source, srcpath, rel)
+
+    def copy(self, item, source, dest, srcpath, dstpath, info, target):
+        rel = item["rel"]
         previous = 0
 
         def progress(offset, size):
@@ -500,6 +556,10 @@ class Batch:
 
     def work(self, item):
         state = "stopped"
+        message, bump = "", 0
+        if item["kind"] == "folder":
+            with self.lock:
+                self._folders[item["id"]] = item["rel"]
         if item["kind"] == "file":
             with self.lock:
                 self.recent.pop(item["id"], None)
@@ -513,13 +573,10 @@ class Batch:
                 self.recent[item["id"]] = (item["rel"], 0, item["size"], "working")
         try:
             state = self.execute(item)
-            self.store.finish(item["id"], state)
         except Paused:
             state = "paused"
-            self.store.finish(item["id"], "ready")
         except NoSpareChannel:
             state = "waiting"
-            self.store.finish(item["id"], "ready")
             raise
         except Exception as error:
             state = "failed"
@@ -546,23 +603,27 @@ class Batch:
             )
             if self.stop.is_set():
                 state = "paused"
-                self.store.finish(item["id"], "ready")
             elif retry and item["tries"] < 2:
                 state = "retry"
                 self.stop.wait(2 * (item["tries"] + 1))
-                self.store.finish(item["id"], "ready", describe(error), 1)
-            elif network:
-                self.stop.set()
-                self.store.finish(item["id"], "failed", describe(error))
+                message, bump = describe(error), 1
             else:
-                self.store.finish(item["id"], "failed", describe(error))
+                if network:
+                    self.stop.set()
+                message = describe(error)
         finally:
             self.release_channel()
             with self.lock:
+                self._folders.pop(item["id"], None)
                 self.active.pop(item["id"], None)
                 if item["id"] in self.recent:
                     name, offset, size, _ = self.recent[item["id"]]
                     self.recent[item["id"]] = (name, offset, size, state)
+            # A worker may immediately reclaim a retry. Never let this attempt
+            # clear the next attempt's live activity after publishing "ready".
+            if state != "stopped":
+                result = "ready" if state in ("paused", "waiting", "retry") else state
+                self.store.finish(item["id"], result, message, bump)
 
     def worker(self):
         job = self.job["id"]
@@ -637,5 +698,7 @@ class Batch:
 
     def pause(self):
         self.stop.set()
+        with _available:
+            _available.notify_all()
         with self.schedule:
             self.schedule.notify_all()

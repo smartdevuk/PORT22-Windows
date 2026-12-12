@@ -231,7 +231,7 @@ class PuTTYWorkspace(unittest.TestCase):
 
         with (
             patch.object(ProfileDialog, "exec_", new_profile),
-            patch("app.download_dir", return_value=str(srv.local)),
+            patch("workspace.download_dir", return_value=str(srv.local)),
             patch("paramiko.client.Agent") as agent,
         ):
             win.edit()

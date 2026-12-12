@@ -4,13 +4,13 @@
 
 Move files between your PC and an SFTP server, see what differs before you copy, and follow every transfer on a live graph. Based on [PORT22 for Chromebook and Linux](https://github.com/smartdevuk/PORT22).
 
-**[Download the Windows x64 installer](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.1/PORT22-1.0.1-windows-x64-setup.exe)** · [Portable ZIP](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.1/PORT22-1.0.1-windows-x64-portable.zip) · [SHA-256 checksums](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.0.1/SHA256SUMS.txt)
+**[Download the Windows x64 installer](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.1.0/PORT22-1.1.0-windows-x64-setup.exe)** · [Portable ZIP](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.1.0/PORT22-1.1.0-windows-x64-portable.zip) · [SHA-256 checksums](https://github.com/smartdevuk/PORT22-Windows/releases/download/v1.1.0/SHA256SUMS.txt)
 
-![PORT22 downloading a folder on Windows. The two file panes stay visible above the throughput graph, then the Transfers view shows the individual files.](docs/media/transfer.gif)
+![Two live connection tabs, a transfer graph and individual file progress while downloading folders](docs/media/workspace.png)
 
-[Watch the recording in MP4](https://github.com/smartdevuk/PORT22-Windows/raw/refs/heads/main/docs/media/transfer.mp4) · [Workspace screenshot](docs/media/workspace.png) · [Transfers screenshot](docs/media/transfers.png)
+[All transfers](docs/media/transfers.png) · [File details](docs/media/details.png) · [Original Windows demo](https://github.com/smartdevuk/PORT22-Windows/raw/refs/heads/main/docs/media/transfer.mp4)
 
-The recording uses a local test server with varying read delays. The graph and progress bars show real SFTP activity. Speeds on your connection will vary.
+The workspace screenshots show real transfers over two SSH connections to a local test server. Speeds on your connection will vary.
 
 ## Install
 
@@ -46,6 +46,14 @@ Settings include hostnames, usernames, file paths and the selected key path. POR
 
 [![Saved server list with search and connection options](docs/media/connections.png)](docs/media/connections.png)
 
+## Work across connections
+
+Start a download, then choose **New tab** and connect to another saved server. For a second independent connection to the current server, click **+ Same server**. Each tab has its own file panes, SSH session, queue, conflict decisions and speed display. Switching tabs keeps every transfer running. Closing a busy tab asks to pause just that tab.
+
+**Preferences → Simultaneous files per tab** accepts 1–20 files. The default is **8**, and upgrades keep a saved limit. A tab runs one batch at a time. Two tabs can therefore transfer up to 16 files at once with the default settings. Folder scans share SSH channels with file copies. Servers can limit the number of channels or connections. If a server refuses extra channels, PORT22 continues with the available ones. Changes apply to new batches or after pausing and resuming.
+
+When two tabs target the same file, one waits and checks the destination again before applying its conflict rule. For uploads this coordination uses the hostname, port and remote path. Avoid using different aliases to write to the same server path at once.
+
 ## Work with files
 
 - **Choose both folders.** Use the folder button beside the local address to pick a drive or folder. Enter a path and press Enter to open it. An unconfirmed path blocks transfers between panes. Press Esc to cancel the edit.
@@ -58,9 +66,15 @@ Settings include hostnames, usernames, file paths and the selected key path. POR
 
 ## Monitor and recover
 
-The 12-second graph shows aggregate payload throughput, peak rate and direction. After a batch stops, the reading changes to its average. Retries count toward throughput. **Transfers** shows individual files and up to 256 recent starts. **Preferences** lets you turn off animation and change the number of simultaneous files from one to eight. Four is the default.
+**File activity** shows paths, sizes, percentages and the folder being scanned. Scroll back through up to 256 recent file starts, or hover over a row for its full path. The graph covers the last 12 seconds for that tab and switches to the batch average when copying stops. Retries count toward throughput. Turn off animation in **Preferences**.
 
-PORT22 runs one batch at a time on one server. It starts copying as it discovers files. Totals can grow during a folder scan. Copies are staged beside the destination, checked for expected length and source changes, then renamed. Replacing a remote file requires the server's POSIX rename extension. Unsupported replacement fails with the previous file still in place.
+- **Resize panels.** Drag the grips between the panes, graph, activity list and queue. PORT22 remembers the proportions. Double-click a grip to reset it, or use **Activity** to hide the graph and file list while browsing.
+- **Watch another transfer.** Open **Transfers** for all tabs. Choose a connection above the graph or click **Watch** beside its running batch.
+- **Find a file.** Choose **Details** on a batch and search by file or folder name. Switch between active, waiting, completed, skipped, failed, removed or all items. Select a failed row to see the error.
+
+![Transfer details showing folder discovery and several active files using sample data](docs/media/details.png)
+
+PORT22 starts copying as it discovers files. Totals can grow during a folder scan. Copies are staged beside the destination, checked for expected length and source changes, then renamed. Replacing a remote file requires the server's POSIX rename extension. Unsupported replacement fails with the previous file still in place.
 
 If a connection drops, PORT22 retries transient errors. After restarting the app, reconnect to the same server and select **Transfers → Resume batch**. Completed files stay completed. A partial file starts again from byte zero. **Failed transfers only** filters batches with errors. **Details** shows failed paths, and **Retry failed** requeues failed entries. **Queue** lets you find and remove waiting items. Clearing completed history leaves files in place.
 
@@ -69,6 +83,8 @@ If a connection drops, PORT22 retries transient errors. After restarting the app
 | Keys | Action |
 | --- | --- |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | Connections / Workspace / Transfers |
+| Ctrl+T / Ctrl+W | Choose a server for a new tab / close the current tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous connection |
 | Ctrl+N / Ctrl+D | New connection / bookmark the current folder pair |
 | Ctrl+F / Ctrl+L | Filter the focused pane / edit its path |
 | Ctrl+H | Show or hide dotfiles |
@@ -102,7 +118,7 @@ Build the executable, installer, ZIP and checksums in `dist\`. The build downloa
 .\.venv\Scripts\python.exe packaging\test_bundle.py
 ```
 
-The last command exercises the connection, PuTTY key reader, updater, user interface and transfer modules embedded in the locally built executable, with the build environment's Python and libraries. It includes a complete key selection and download using a disposable encrypted PPK file. Update tests simulate GitHub responses and the installer launch. Only use it on a trusted build.
+The last command exercises the connection, PuTTY key reader, updater, user interface and transfer modules embedded in the locally built executable, with the build environment's Python and libraries. It includes a complete key selection and download using a disposable encrypted PPK file, parallel connections, 20 simultaneous downloads and a server that accepts only three channels. Update tests simulate GitHub responses and the installer launch. Only use it on a trusted build.
 
 See [the client comparison and test results](docs/client-comparison.md) for how FileZilla, WinSCP and Cyberduck informed the Windows version.
 

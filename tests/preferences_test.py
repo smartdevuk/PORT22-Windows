@@ -49,6 +49,30 @@ class UpdateFlow(unittest.TestCase):
         self.p = self.win.prefs
         self.p.setAttribute(Qt.WA_DontShowOnScreen)
 
+    def test_new_parallel_default_and_saved_limit(self):
+        seen = []
+
+        def choose():
+            seen.append(
+                (
+                    self.p.parallel.minimum(),
+                    self.p.parallel.value(),
+                    self.p.parallel.maximum(),
+                )
+            )
+            self.p.parallel.setValue(20)
+            self.p.accept()
+
+        QTimer.singleShot(0, choose)
+        self.win.preferences()
+        self.assertEqual(seen, [(1, 8, 20)])
+        self.assertEqual(self.store.objects("settings")["parallel"], 20)
+        self.win.close()
+        self.open_window()
+        QTimer.singleShot(0, choose)
+        self.win.preferences()
+        self.assertEqual(seen[-1], (1, 20, 20))
+
     def test_startup_opt_in_and_transfer_settings(self):
         self.request.assert_not_called()
 
@@ -120,11 +144,8 @@ class UpdateFlow(unittest.TestCase):
         self.confirm.return_value = QMessageBox.No
         self.p.install.click()
         self.confirm.return_value = QMessageBox.Yes
-        self.win.batch = object()
-        try:
+        with patch.object(self.win, "has_transfers", return_value=True):
             self.p.install.click()
-        finally:
-            self.win.batch = None
         self.assertIn("pause", self.p.status.text())
         self.p.setup.write_bytes(b"different")
         self.p.install.click()

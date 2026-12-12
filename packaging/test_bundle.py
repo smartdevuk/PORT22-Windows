@@ -29,6 +29,7 @@ def main():
         "telemetry",
         "updates",
         "preferences",
+        "workspace",
         "app",
     ):
         spec = spec_from_loader(name, loader=None, origin="PORT22.exe")
@@ -52,6 +53,11 @@ def main():
             "ppk_test",
             "updates_test",
             "preferences_test",
+            "tabs_test",
+            "concurrency_test",
+            "parallel_safety_test",
+            "lanes_test",
+            "details_test",
         ]
     )
     logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)

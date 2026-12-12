@@ -23,6 +23,10 @@ from PyQt5.QtWidgets import (
 from visual import button, frame, label
 
 
+def parallel_limit(settings):
+    return min(20, max(1, settings.get("parallel", 8)))
+
+
 class Preferences(QDialog):
     """Keep the update state across visits without blocking the SFTP workspace."""
 
@@ -42,11 +46,11 @@ class Preferences(QDialog):
         layout.setSpacing(12)
         layout.addWidget(label("Transfers", "h2"))
         row = QHBoxLayout()
-        row.addWidget(label("Simultaneous files per batch"))
+        row.addWidget(label("Simultaneous files per tab  ·  1–20"))
         row.addStretch()
         self.parallel = QSpinBox()
-        self.parallel.setRange(1, 8)
-        self.parallel.setAccessibleName("Simultaneous files per batch")
+        self.parallel.setRange(1, 20)
+        self.parallel.setAccessibleName("Simultaneous files per tab")
         self.parallel.setMinimumWidth(72)
         row.addWidget(self.parallel)
         layout.addLayout(row)
@@ -101,7 +105,7 @@ class Preferences(QDialog):
 
     def edit(self):
         settings = self.owner.settings
-        self.parallel.setValue(settings.get("parallel", 4))
+        self.parallel.setValue(parallel_limit(settings))
         self.motion.setChecked(settings.get("motion", True))
         self.automatic.setChecked(settings.get("check_updates", False))
         if not self.exec_():
@@ -247,7 +251,7 @@ class Preferences(QDialog):
         if self.owner.connecting:
             self.status.setText("Finish connecting before installing the update.")
             return True
-        if self.owner.batch:
+        if self.owner.has_transfers():
             self.status.setText("Finish or pause active transfers before installing.")
             return True
         return False

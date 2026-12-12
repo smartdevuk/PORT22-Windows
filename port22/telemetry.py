@@ -2,11 +2,12 @@
 
 import time
 from collections import deque
+from html import escape
 from math import ceil, log2
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import QScrollBar, QWidget
+from PyQt5.QtWidgets import QScrollBar, QToolTip, QWidget
 from widgets import fmt
 
 WINDOW = 12.0
@@ -46,6 +47,12 @@ class Throughput:
     def average(self):
         return self.total / max(0.001, self.last - self.start)
 
+    @property
+    def elapsed(self):
+        hours, seconds = divmod(int(max(0, self.last - self.start)), 3600)
+        minutes, seconds = divmod(seconds, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
 
 def number(p, rect, value, size, colour, *, bold=False, align=Qt.AlignLeft):
     f = QFont("Consolas")
@@ -65,18 +72,23 @@ class Monitor(QWidget):
         self.motion = True
         self.direction = "Download"
         self.outcome = ""
-        self.setFixedHeight(169)
+        self.setMinimumSize(280, 96)
+        self.resize(self.sizeHint())
         self.timer = QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self.update)
         self.setAccessibleName("Transfer throughput")
+
+    def sizeHint(self):
+        return QSize(400, 169)
 
     def display(self, direction, outcome, motion):
         self.direction, self.outcome, self.motion = direction, outcome, motion
         self.setVisible(True)
         speed = self.series.rate if self.series.running else self.series.average
         self.setAccessibleDescription(
-            f"{direction}, {outcome or 'running'}, {fmt(int(speed))} per second"
+            f"{direction}, {outcome or 'running'}, {fmt(int(speed))} per second, "
+            f"{self.series.elapsed} elapsed, peak {fmt(int(self.series.peak))} per second"
         )
         self.sync_timer()
         self.update()
@@ -105,7 +117,9 @@ class Monitor(QWidget):
         s = self.series
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        width, height = self.width(), self.height() - 31
+        width = self.width()
+        route = self.height() >= 128
+        height = self.height() - (31 if route else 0)
         outer = QRectF(0.7, 0.7, width - 1.4, self.height() - 1.4)
         bg = QLinearGradient(0, 0, width, height)
         bg.setColorAt(0, QColor("#241b33"))
@@ -117,12 +131,13 @@ class Monitor(QWidget):
         bright = "#acffe1" if self.direction == "Download" else "#debbff"
         main = s.rate if s.running else s.average
         amount, unit = fmt(int(main)).split(" ")
-        split = 205 if width > 540 else 157
-        small = height < 120
+        split = max(112, min(205, int(width * 0.35)))
+        small = height < 132
+        margin = 10 if width < 400 else 17
         top = 9 if small else 17
         number(
             p,
-            QRectF(17, top, split - 22, 14),
+            QRectF(margin, top, split - margin - 4, 14),
             "↓ DOWNLOAD" if self.direction == "Download" else "↑ UPLOAD",
             12,
             bright,
@@ -130,38 +145,62 @@ class Monitor(QWidget):
         )
         number(
             p,
-            QRectF(15, 23 if small else 36, split - 12, 34 if small else 48),
+            QRectF(
+                margin - 2, 23 if small else 36, split - margin, 34 if small else 48
+            ),
             amount,
-            28 if small else 36 if len(amount) <= 5 else 30,
+            min(28 if small else 36, int((split - 2 * margin) / (0.56 * len(amount)))),
             "#f7f3ff",
             bold=True,
         )
         number(
             p,
-            QRectF(18, 55 if small else 87, split - 22, 17),
+            QRectF(margin, 54 if small else 87, split - margin - 4, 17),
             unit + "/s  " + ("LIVE" if s.running else "AVG"),
             12,
             "#d1bbeb",
         )
+        if height >= 162:
+            number(
+                p,
+                QRectF(margin, 113, split - margin - 4, 16),
+                f"TIME  {s.elapsed}",
+                11,
+                "#c8b6d7",
+            )
+        if height >= 186 and s.running:
+            number(
+                p,
+                QRectF(margin, 135, split - margin - 4, 16),
+                f"AVG  {fmt(int(s.average))}/s",
+                11,
+                "#c8b6d7",
+            )
         caption = f"{len(s.active)} active" if s.running else self.outcome
-        number(p, QRectF(18, height - 22, split - 18, 14), caption, 12, bright)
+        number(
+            p,
+            QRectF(margin, height - 22, split - margin - 4, 14),
+            caption,
+            11 if split < 132 else 12,
+            bright,
+        )
         p.setPen(QPen(QColor("#47354f"), 1))
         p.drawLine(QPointF(split, 14), QPointF(split, height - 14))
         box = QRectF(
-            split + 18,
+            split + margin,
             29 if small else 42,
-            width - split - 36,
+            width - split - 2 * margin,
             height - (56 if small else 76),
         )
         number(
             p,
             QRectF(box.left(), top, box.width(), 16),
-            "THROUGHPUT   /   12 s",
+            "THROUGHPUT   /   12 s" if box.width() >= 295 else "LAST 12 s",
             12,
             "#d1c2df",
             bold=True,
         )
-        if box.width() > 270:
+        if box.width() >= 198:
             number(
                 p,
                 QRectF(box.left(), top, box.width(), 16),
@@ -222,9 +261,14 @@ class Monitor(QWidget):
             p.setBrush(QColor(bright))
             p.drawEllipse(prev, 3.1, 3.1)
             p.restore()
-        number(
-            p, QRectF(box.left(), height - 22, box.width(), 14), "−12 s", 11, "#aa99b9"
-        )
+        if box.width() > 195:
+            number(
+                p,
+                QRectF(box.left(), height - 22, box.width(), 14),
+                "−12 s",
+                11,
+                "#aa99b9",
+            )
         number(
             p,
             QRectF(box.left(), height - 22, box.width(), 14),
@@ -233,7 +277,8 @@ class Monitor(QWidget):
             "#c8b6d7",
             align=Qt.AlignRight,
         )
-        self.draw_route(p, bright)
+        if route:
+            self.draw_route(p, bright)
         p.end()
 
     def draw_route(self, p, colour):
@@ -290,67 +335,119 @@ class Monitor(QWidget):
 
 
 class FileLanes(QWidget):
-    """A fixed four-row viewport over recent file starts, oldest to newest."""
+    """Resizable recent history. The live end always contains the working files."""
+
+    HEADER = 26
+    ROW = 27
 
     def __init__(self):
         super().__init__()
         self.tracks = {}
         self.keys = []
         self.states = {}
-        self.setFixedHeight(30 + 27 * 4)
+        self.offsets = {}
+        self.scanning = None
+        self.working = 0
         self.scroll = QScrollBar(Qt.Vertical, self)
         self.scroll.setAccessibleName("File activity history")
-        self.scroll.setPageStep(4)
-        self.scroll.valueChanged.connect(self.update)
+        self.scroll.setRange(0, 0)
+        self.scroll.valueChanged.connect(self.describe)
         self.scroll.hide()
         self.sample_time = 0
         self.motion = True
         self.timer = QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self.animate)
+        self.setAccessibleName("File activity")
+        self.setMinimumSize(280, 96)
+        self.resize(self.sizeHint())
 
-    def set_files(self, active, now, motion):
+    def sizeHint(self):
+        return QSize(520, 30 + self.ROW * 4)
+
+    @property
+    def row_count(self):
+        return max(1, round((self.height() - self.HEADER - 4) / self.ROW))
+
+    @property
+    def row_height(self):
+        return (self.height() - self.HEADER - 4) / self.row_count
+
+    def visible_keys(self):
+        first = self.scroll.value()
+        return self.keys[first : first + self.row_count]
+
+    def set_files(self, active, now, motion, scanning=None):
         tracks = {}
+        recent, working = [], []
         for key, (name, offset, size, state) in active.items():
             target = 1 if state == "done" else min(1, offset / size) if size else 0
             start = self.fraction(key, now) if key in self.tracks and motion else target
             tracks[key] = (name, start, target, size)
-        follow = self.scroll.value() == self.scroll.maximum()
+            (working if state == "working" else recent).append(key)
         anchor = self.keys[self.scroll.value()] if self.keys else None
-        self.keys = list(tracks)
+        self.keys = recent + working
+        self.working = len(working)
         self.states = {key: row[3] for key, row in active.items()}
-        self.scroll.setRange(0, max(0, len(tracks) - 4))
-        self.scroll.setVisible(len(tracks) > 4)
-        if follow:
-            self.scroll.setValue(self.scroll.maximum())
-        elif anchor in tracks:
-            self.scroll.setValue(self.keys.index(anchor))
+        self.offsets = {key: row[1] for key, row in active.items()}
+        self.scanning = scanning
         self.tracks = tracks
         self.sample_time = now
         self.motion = motion
+        self.refresh_scroll(anchor)
         self.show()
         if (
             self.isVisible()
-            and self.motion
+            and motion
             and any(abs(a - b) > 0.0001 for _, a, b, _ in tracks.values())
         ):
             self.timer.start()
         else:
             self.timer.stop()
-        self.setAccessibleName("Active files")
-        self.setAccessibleDescription(
-            ", ".join(
-                f"{name}, {target:.0%}"
-                for name, _, target, _ in list(tracks.values())[
-                    self.scroll.value() : self.scroll.value() + 4
-                ]
-            )
-        )
+
+    def refresh_scroll(self, anchor=None):
+        follow = self.scroll.value() == self.scroll.maximum()
+        self.scroll.setPageStep(self.row_count)
+        self.scroll.setRange(0, max(0, len(self.keys) - self.row_count))
+        self.scroll.setVisible(self.scroll.maximum() > 0)
+        if follow:
+            self.scroll.setValue(self.scroll.maximum())
+        elif anchor in self.tracks:
+            self.scroll.setValue(self.keys.index(anchor))
+        self.describe()
+
+    def file_info(self, key):
+        name, _, target, size = self.tracks[key]
+        state = self.states[key]
+        status = f"{target:.0%}" if state == "working" else state.capitalize()
+        return f"{name} · {fmt(self.offsets[key])} / {fmt(size)} · {status}"
+
+    def describe(self):
+        details = [self.file_info(key) for key in self.visible_keys()]
+        if self.scanning:
+            details.insert(0, f"Scanning {self.scanning}")
+        self.setAccessibleDescription("\n".join(details))
         self.update()
 
     def resizeEvent(self, event):
-        self.scroll.setGeometry(self.width() - 15, 28, 13, 106)
+        self.scroll.setGeometry(self.width() - 15, self.HEADER, 12, self.height() - 32)
+        self.refresh_scroll()
         super().resizeEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip:
+            row = int((event.pos().y() - self.HEADER) // self.row_height)
+            visible = self.visible_keys()
+            if row < 0 and self.scanning:
+                text = f"Scanning {self.scanning}"
+            elif 0 <= row < len(visible):
+                text = self.file_info(visible[row])
+            else:
+                QToolTip.hideText()
+                return True
+            QToolTip.showText(event.globalPos(), f"<qt>{escape(text)}</qt>", self)
+            return True
+        return super().event(event)
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y() or event.pixelDelta().y()
@@ -378,56 +475,99 @@ class FileLanes(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w = self.width()
-        left = 12
-        limit = max(125, min(w * 0.42, 345))
-        right = w - 94
         p.setBrush(QColor("#18131f"))
         p.setPen(QPen(QColor("#40334e"), 1))
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, self.height() - 1), 8, 8)
-        number(
-            p, QRectF(left, 2, w - 24, 24), "FILE ACTIVITY", 10, "#beadcd", bold=True
-        )
-        now = time.monotonic()
-        if not self.keys:
-            number(p, QRectF(left, 28, w - 32, 22), "Waiting for files…", 11, "#ad9bbd")
-        start = self.scroll.value()
-        for i, key in enumerate(self.keys[start : start + 4]):
-            name, _, target, _ = self.tracks[key]
-            row = 28 + i * 27
-            number(p, QRectF(left, row, 22, 21), f"{start + i + 1:02d}", 10, "#ad8dd4")
-            # Use the available label width; long paths retain their basename.
-            font = QFont("Consolas")
-            font.setPixelSize(11)
-            p.setFont(font)
-            text = p.fontMetrics().elidedText(
-                name, Qt.ElideLeft, int(limit - left - 39)
+        number(p, QRectF(12, 1, 88, 24), "FILE ACTIVITY", 11, "#ccb6e5", bold=True)
+        if self.scanning:
+            width = w - 198
+            path = p.fontMetrics().elidedText(self.scanning, Qt.ElideLeft, width - 36)
+            number(p, QRectF(105, 1, width, 24), f"SCAN  {path}", 11, "#cbaeff")
+        if self.keys:
+            count = (
+                f"{self.working} ACTIVE" if self.working else f"{len(self.keys)} RECENT"
             )
-            number(
-                p, QRectF(left + 29, row, limit - left - 34, 21), text, 11, "#e6deef"
-            )
-            y = row + 11
-            length = right - limit
-            fraction = self.fraction(key, now) if self.motion else target
-            x = limit + length * fraction
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#34283f"))
-            p.drawRoundedRect(QRectF(limit, y - 2, length, 4), 2, 2)
-            if fraction:
-                glow = QLinearGradient(limit, 0, max(limit + 1, x), 0)
-                glow.setColorAt(0, QColor("#70518d"))
-                glow.setColorAt(1, QColor("#d4a9fc"))
-                p.setBrush(glow)
-                p.drawRoundedRect(QRectF(limit, y - 2, max(1, x - limit), 4), 2, 2)
-                p.setBrush(QColor("#e7c9ff"))
-                p.drawEllipse(QPointF(x, y), 2.8, 2.8)
             number(
                 p,
-                QRectF(right + 5, row, 64, 21),
-                f"{target:.0%}"
-                if self.states[key] == "working"
-                else self.states[key].capitalize(),
+                QRectF(w - 88, 1, 76, 24),
+                count,
                 11,
-                "#d7c4e6",
+                "#95efd4" if self.working else "#beadcd",
+                bold=True,
                 align=Qt.AlignRight,
             )
+        else:
+            text = "Scanning folders…" if self.scanning else "Waiting for files…"
+            number(p, QRectF(12, 28, w - 24, 22), text, 11, "#ad9bbd")
+        p.setPen(QPen(QColor("#352a41"), 1))
+        p.drawLine(10, self.HEADER - 1, w - 10, self.HEADER - 1)
+        now = time.monotonic()
+        for i, key in enumerate(self.visible_keys()):
+            self.draw_file(p, key, self.HEADER + i * self.row_height, now)
         p.end()
+
+    def draw_file(self, p, key, row, now):
+        name, _, target, size = self.tracks[key]
+        state = self.states[key]
+        active = state == "working"
+        status = f"{target:.0%}" if active else state.capitalize()
+        colour = {"working": "#9df6da", "failed": "#ffb9bb", "retry": "#ffdb9f"}.get(
+            state, "#b7a9c7"
+        )
+        right = self.width() - (23 if self.scroll.maximum() else 12)
+        wide = right >= 585
+        centre = row + self.row_height / 2 - (0 if wide else 2)
+        amount = fmt(self.offsets[key])
+        total = fmt(size)
+        if amount.split()[-1] == total.split()[-1]:
+            amount = amount.split()[0]
+        text = f"{amount} / {total}" if active else total
+        number(
+            p,
+            QRectF(right - 53, centre - 9, 53, 18),
+            status,
+            11,
+            colour,
+            align=Qt.AlignRight,
+        )
+        end = right - (65 if wide else 53)
+        number(
+            p,
+            QRectF(end - 139, centre - 9, 139, 18),
+            text,
+            11,
+            "#c6b9d6",
+            align=Qt.AlignRight,
+        )
+        if wide:
+            limit = int(right * 0.44)
+            bar = QRectF(limit + 15, centre - 2, right - 233 - limit, 4)
+        else:
+            limit = end - p.fontMetrics().horizontalAdvance(text) - 8
+            bar = QRectF(12, row + self.row_height - 4, right - 12, 2)
+        font = QFont("Consolas")
+        font.setPixelSize(12)
+        p.setFont(font)
+        path = p.fontMetrics().elidedText(name, Qt.ElideLeft, limit - 12)
+        number(
+            p,
+            QRectF(12, centre - 9, limit - 12, 18),
+            path,
+            12,
+            "#f5f0fc" if active else "#b9afc8",
+        )
+        if wide or active:
+            fraction = self.fraction(key, now) if self.motion else target
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#372b44"))
+            p.drawRoundedRect(bar, 2, 2)
+            if fraction:
+                bar.setWidth(max(1, bar.width() * fraction))
+                if active:
+                    glow = QLinearGradient(bar.left(), 0, bar.right(), 0)
+                    glow.setColorAt(0, QColor("#b791fc"))
+                    glow.setColorAt(1, QColor("#91f2d0"))
+                    p.setBrush(glow)
+                else:
+                    p.setBrush(QColor("#655079"))
+                p.drawRoundedRect(bar, 2, 2)

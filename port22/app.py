@@ -1,24 +1,21 @@
 #!/usr/bin/python3
-import os
 import posixpath
-import stat
 import sys
 import threading
 import time
 import uuid
-from collections import defaultdict
-from contextlib import nullcontext
 from pathlib import Path
 
-from conflicts import POLICIES, ConflictRules
+from conflicts import POLICIES
 from connection import Session, describe, load_key
-from dialogs import ConflictDialog, PermissionDialog, QueueDialog
-from preferences import Preferences
-from PyQt5.QtCore import QLockFile, QObject, Qt, QTimer, pyqtSignal
+from dialogs import QueueDialog, TransferDetails
+from preferences import Preferences, parallel_limit
+from PyQt5.QtCore import QLockFile, QObject, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QInputDialog,
@@ -26,21 +23,20 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QScrollArea,
     QShortcut,
     QSizePolicy,
-    QSplitter,
     QStackedWidget,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
 from store import Store, data_dir
 from telemetry import FileLanes, Monitor, Throughput
-from transfer import Batch, Endpoint, kind, safe_name, windows_name
 from updates import VERSION
 from visual import BG, LILAC, STYLES, SignalArt, button, frame, icon, label
-from widgets import Pane, ProfileDialog, compare_entries, download_dir, fmt
+from widgets import ProfileDialog, fmt
+from workspace import Divider, Workspace, progress_text
 
 
 def page():
@@ -114,6 +110,17 @@ class Dispatch(QObject):
         return val
 
 
+class ConnectionTabs(QTabBar):
+    def tabSizeHint(self, index):
+        # Keep targets still as live speeds fluctuate.
+        size = super().tabSizeHint(index)
+        size.setWidth(257)
+        return size
+
+    def minimumTabSizeHint(self, index):
+        return self.tabSizeHint(index)
+
+
 class Window(QMainWindow):
     def __init__(self, store):
         super().__init__()
@@ -121,15 +128,20 @@ class Window(QMainWindow):
         self.bridge = Dispatch()
         self.profiles = store.objects("profiles")
         self.settings = store.objects("settings")
-        self.session = None
-        self.conflicts = None
+        self.workspaces = []
+        self.retiring = []
+        self.current = None
+        # Only the UI thread dispatches jobs. A saved profile can have many active
+        # SSH connections, so its id alone must never select a queue for scheduling.
+        self.owners = {}
+        self.conflict_prompt = threading.Lock()
         self.connecting = False
-        self.batch = None
+        self.follow = None
+        self.monitored = []
         self.closing = False
         self.queue_widgets = {}
         self.queue_key = None
         self.monitor_job = None
-        self.series = Throughput()
         self.setWindowTitle("PORT22")
         root_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
         self.setWindowIcon(QIcon(str(root_dir / "assets" / "port22.png")))
@@ -186,8 +198,30 @@ class Window(QMainWindow):
         v.addWidget(self.pref_button)
         self.status = label("○  Disconnected", "micro")
         v.addWidget(self.status)
+        column = QVBoxLayout()
+        column.setSpacing(0)
+        outer.addLayout(column, 1)
+        self.tab_strip = QWidget()
+        bar = QHBoxLayout(self.tab_strip)
+        bar.setContentsMargins(22, 12, 22, 4)
+        bar.setSpacing(8)
+        self.tabs = ConnectionTabs()
+        self.tabs.setExpanding(False)
+        self.tabs.setDrawBase(False)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideMiddle)
+        self.tabs.setAccessibleName("Open SFTP connections")
+        self.tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.tabs.currentChanged.connect(self.select_tab)
+        self.tabs.tabBarClicked.connect(self.select_tab)
+        bar.addWidget(self.tabs, 1)
+        new_tab = button("New tab", lambda: self.show_page(0), "plus")
+        new_tab.setToolTip("Choose a connection for another tab  ·  Ctrl+T")
+        bar.addWidget(new_tab)
+        self.tab_strip.hide()
+        column.addWidget(self.tab_strip)
         self.stack = QStackedWidget()
-        outer.addWidget(self.stack, 1)
+        column.addWidget(self.stack, 1)
         saved, lay = page()
         self.stack.addWidget(saved)
         self.hero = SignalArt()
@@ -215,67 +249,8 @@ class Window(QMainWindow):
         self.cards = scroll_list(lay)
         self.saved_foot = label("", "micro")
         lay.addWidget(self.saved_foot)
-        work, wl = page()
-        self.stack.addWidget(work)
-        top = QHBoxLayout()
-        self.work_title = label("Workspace", "h1")
-        self.work_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        top.addWidget(self.work_title, 1)
-        self.compare = button("Differences", self.compare_folders, "compare")
-        self.compare.setCheckable(True)
-        self.compare.setToolTip(
-            "Compare this level by name, type, file size and modified time. No files will be copied."
-        )
-        top.addWidget(self.compare)
-        self.dotfiles = QCheckBox("Hidden files")
-        self.dotfiles.setChecked(self.settings.get("hidden", False))
-        self.dotfiles.toggled.connect(self.toggle_hidden)
-        top.addWidget(self.dotfiles)
-        top.addWidget(button("Disconnect", self.disconnect))
-        wl.addLayout(top)
-        self.address_hint = label("", "mint")
-        self.address_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        wl.addWidget(self.address_hint)
-        spl = QSplitter()
-        spl.setHandleWidth(10)
-        spl.setChildrenCollapsible(False)
-        self.local = Pane(True)
-        self.remote = Pane(False)
-        for p in (self.local, self.remote):
-            spl.addWidget(p)
-            p.goto.connect(lambda path, p=p: self.browse(p, path))
-            p.send.connect(lambda p=p: self.enqueue(p))
-            p.selection.connect(self.selection)
-            p.permissions.connect(lambda p=p: self.permissions(p))
-            p.new_folder.connect(lambda p=p: self.change_name(p, False))
-            p.rename.connect(lambda p=p: self.change_name(p, True))
-        self.local.table.dropped.connect(lambda _: self.enqueue(self.remote))
-        self.remote.table.dropped.connect(lambda _: self.enqueue(self.local))
-        self.remote.table.explorer_drop.connect(self.explorer_upload)
-        spl.setSizes([500, 500])
-        wl.addWidget(spl, 1)
-        strip = frame()
-        strip_layout = QHBoxLayout(strip)
-        strip_layout.setContentsMargins(12, 8, 10, 8)
-        self.work_monitor = Monitor(self.series)
-        self.work_monitor.hide()
-        wl.addWidget(self.work_monitor)
-        self.work_note = label("", "muted")
-        self.work_note.setWordWrap(True)
-        strip_layout.addWidget(self.work_note, 1)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedSize(126, 6)
-        self.progress.hide()
-        strip_layout.addWidget(self.progress)
-        self.pause_button = button("Pause", self.pause_current)
-        self.pause_button.hide()
-        strip_layout.addWidget(self.pause_button)
-        strip_layout.addWidget(
-            button("View transfers", lambda: self.show_page(2), "queue")
-        )
-        wl.addWidget(strip)
+        self.pages = QStackedWidget()
+        self.stack.addWidget(self.pages)
         queue, ql = page()
         self.stack.addWidget(queue)
         self.clear_done = button("Clear completed", self.clear_history)
@@ -285,15 +260,32 @@ class Window(QMainWindow):
         filters.addWidget(self.queue_top, 1)
         self.failed_only = QCheckBox("Failed transfers only")
         self.failed_only.toggled.connect(self.draw_queue)
+        self.picker = QComboBox()
+        self.picker.setAccessibleName("Transfer activity by tab")
+        self.picker.setMaximumWidth(248)
+        self.picker.currentIndexChanged.connect(self.choose_monitor)
+        self.picker.hide()
+        filters.addWidget(self.picker)
         filters.addWidget(self.failed_only)
         ql.addLayout(filters)
-        self.queue_monitor = Monitor(self.series)
-        self.queue_monitor.hide()
-        ql.addWidget(self.queue_monitor)
+        self.queue_monitor = Monitor(Throughput())
         self.lanes = FileLanes()
+        batch_list = QWidget()
+        batch_list.setObjectName("page")
+        batch_list.setMinimumHeight(108)
+        batch_layout = QVBoxLayout(batch_list)
+        batch_layout.setContentsMargins(0, 0, 0, 0)
+        self.queue_cards = scroll_list(batch_layout)
+        self.queue_split = Divider(
+            self,
+            "transfers",
+            Qt.Vertical,
+            [self.queue_monitor, self.lanes, batch_list],
+            [154, 180, 251],
+        )
+        self.queue_monitor.hide()
         self.lanes.hide()
-        ql.addWidget(self.lanes)
-        self.queue_cards = scroll_list(ql)
+        ql.addWidget(self.queue_split, 1)
         self.show_page(0)
         self.draw_profiles()
         self.timer = QTimer(self)
@@ -304,13 +296,21 @@ class Window(QMainWindow):
             QKeySequence("Ctrl+H"),
             self,
             activated=lambda: (
-                self.dotfiles.toggle() if self.stack.currentIndex() == 1 else None
+                self.current.dotfiles.toggle()
+                if self.stack.currentIndex() == 1
+                else None
             ),
         )
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.show_page(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.show_page(1))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.show_page(2))
         QShortcut(QKeySequence("Ctrl+D"), self, activated=self.save_pair)
+        QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.show_page(0))
+        QShortcut(QKeySequence("Ctrl+W"), self, activated=self.disconnect)
+        QShortcut(QKeySequence("Ctrl+Tab"), self, activated=lambda: self.cycle(1))
+        QShortcut(
+            QKeySequence("Ctrl+Shift+Tab"), self, activated=lambda: self.cycle(-1)
+        )
         self.prefs = Preferences(self)
         if self.settings.get("check_updates", False):
             self.prefs.start_check()
@@ -322,8 +322,7 @@ class Window(QMainWindow):
             return
         compact = self.width() < 940
         self.rail.setFixedWidth(66 if compact else 192)
-        if hasattr(self, "work_monitor"):
-            self.work_monitor.setFixedHeight(128 if self.height() < 690 else 169)
+        if hasattr(self, "hero"):
             self.hero.setFixedHeight(155 if self.height() < 650 else 184)
         self.brand_text.setVisible(not compact)
         self.status.setVisible(not compact)
@@ -387,7 +386,7 @@ class Window(QMainWindow):
         self.profile_filter.setVisible(len(profiles) > 1)
         term = self.profile_filter.text().casefold() if len(profiles) > 1 else ""
         self.lead.setText(
-            "Choose a server to open its file workspace."
+            "Choose a server to open a new tab. Other tabs keep transferring."
             if profiles
             else "Add your first server to get started."
         )
@@ -463,11 +462,15 @@ class Window(QMainWindow):
             identity.setVisible(self.width() >= 1000)
             self.key_labels.append(identity)
             row.addWidget(identity)
-            here = self.session and self.session.profile["id"] == p["id"]
+            here = self.open_for(p["id"])
             go = button(
-                "Open" if here else "Connect", lambda p=p: self.connect_to(p), "right"
+                "New tab" if here else "Connect",
+                lambda p=p: self.connect_to(p),
+                "plus" if here else "right",
             )
             go.setEnabled(not self.connecting)
+            if here:
+                go.setToolTip("Connect again in a separate tab")
             row.addWidget(go)
             menu = button("", symbol="more")
             menu.setFixedWidth(34)
@@ -488,7 +491,7 @@ class Window(QMainWindow):
         self.saved_foot.setText(
             "Connecting…"
             if self.connecting
-            else f"PORT22   /   {VERSION}     ·     {self.settings.get('parallel', 4)} parallel transfers"
+            else f"PORT22   /   {VERSION}     ·     {parallel_limit(self.settings)} simultaneous files per tab"
         )
 
     def unfinished(self, p):
@@ -500,9 +503,7 @@ class Window(QMainWindow):
     def edit(self, p=None):
         if self.connecting:
             return
-        if p and (
-            self.connecting or self.session and self.session.profile["id"] == p["id"]
-        ):
+        if p and self.open_for(p["id"]):
             self.alert("Disconnect before editing this connection.")
             return
         dlg = ProfileDialog(self, dict(p) if p else None)
@@ -526,12 +527,7 @@ class Window(QMainWindow):
             self.connect_to(new)
 
     def remove(self, p):
-        if (
-            self.connecting
-            or self.session
-            and self.session.profile["id"] == p["id"]
-            or self.unfinished(p)
-        ):
+        if self.connecting or self.open_for(p["id"]) or self.unfinished(p):
             self.alert(
                 "Disconnect and finish or remove this server’s queued transfers first."
             )
@@ -565,7 +561,7 @@ class Window(QMainWindow):
             return
         key = "bookmarks:" + self.session.profile["id"]
         menu.addAction("Save folder pair…    Ctrl+D", self.save_pair).setEnabled(
-            self.stack.currentIndex() == 1 and self.compare.isEnabled()
+            self.stack.currentIndex() == 1 and self.current.compare.isEnabled()
         )
         pairs = self.settings.get(key, {})
         if pairs:
@@ -588,7 +584,7 @@ class Window(QMainWindow):
         if (
             not self.session
             or self.stack.currentIndex() != 1
-            or not self.compare.isEnabled()
+            or not self.current.compare.isEnabled()
         ):
             return
         key = "bookmarks:" + self.session.profile["id"]
@@ -608,13 +604,15 @@ class Window(QMainWindow):
             return
         pairs[name] = pair
         self.store.save("settings", key, pairs)
-        if not self.batch:
-            self.work_note.setText(f"Saved both folders in Bookmarks  ·  {name}")
+        if not self.current.batch:
+            self.current.work_note.setText(
+                f"Saved both folders in Bookmarks  ·  {name}"
+            )
 
     def open_pair(self, paths):
         self.show_page(1)
         for pane, path in zip((self.local, self.remote), paths):
-            self.browse(pane, path)
+            self.current.browse(pane, path)
 
     def remove_pair(self, key, name):
         pairs = self.settings[key]
@@ -649,17 +647,68 @@ class Window(QMainWindow):
         box.exec_()
         return box.clickedButton() == yes
 
+    @property
+    def session(self):
+        return self.current.session if self.current else None
+
+    @property
+    def local(self):
+        return self.current.local
+
+    @property
+    def remote(self):
+        return self.current.remote
+
+    @property
+    def compare(self):
+        return self.current.compare
+
+    @property
+    def batch(self):
+        return self.current.batch if self.current else None
+
+    def enqueue(self, pane):
+        if self.current and pane in (self.local, self.remote):
+            self.current.enqueue(pane)
+
+    def has_transfers(self):
+        return any(ws.batch for ws in self.workspaces + self.retiring)
+
+    def open_for(self, profile_id):
+        return [ws for ws in self.workspaces if ws.profile["id"] == profile_id]
+
+    def select_tab(self, index):
+        if 0 <= index < len(self.workspaces):
+            self.activate(self.workspaces[index])
+
+    def cycle(self, step):
+        if self.workspaces:
+            self.select_tab((self.tabs.currentIndex() + step) % len(self.workspaces))
+
+    def activate(self, ws):
+        if ws not in self.workspaces:
+            return
+        self.current = ws
+        with QSignalBlocker(self.tabs):
+            self.tabs.setCurrentIndex(self.workspaces.index(ws))
+        self.pages.setCurrentWidget(ws)
+        self.show_page(1)
+
+    def status_text(self):
+        count = len(self.workspaces)
+        self.status.setStyleSheet("color: #8ee0ca" if count else "")
+        self.status.setText(
+            "◌  Connecting"
+            if self.connecting
+            else (f"●  {count} connected" if count else "○  Disconnected")
+        )
+
     def connect_to(self, p):
-        if self.connecting:
-            return
-        if self.session and self.session.profile["id"] == p["id"]:
-            self.show_page(1)
-            return
-        if self.session and not self.disconnect():
+        if self.connecting or self.closing:
             return
         self.connecting = True
         self.draw_profiles()
-        self.status.setText("◌  Connecting")
+        self.status_text()
 
         def connect():
             if p.get("auth") == "agent":
@@ -687,388 +736,104 @@ class Window(QMainWindow):
 
         def ok(result):
             self.connecting = False
-            self.session, home = result
-            self.conflicts = ConflictRules(self.ask_conflict)
-            self.status.setText("●  Connected")
-            self.status.setStyleSheet("color: #8ee0ca")
+            session, home = result
+            name = p["name"]
+            taken = {ws.name for ws in self.workspaces}
+            number = 1
+            while name in taken:
+                number += 1
+                name = f"{p['name']} · {number}"
+            ws = Workspace(self, session, home, name)
+            self.workspaces.append(ws)
+            self.pages.addWidget(ws)
+            with QSignalBlocker(self.tabs):
+                index = self.tabs.addTab(icon("server"), name.replace("&", "&&"))
+                close = button(
+                    "×",
+                    lambda: self.close_tab(self.workspaces.index(ws)),
+                    style="tabClose",
+                )
+                close.setFixedSize(23, 23)
+                close.setAccessibleName(f"Close {name}")
+                close.setToolTip(f"Close {name}")
+                self.tabs.setTabButton(index, QTabBar.RightSide, close)
+            self.tab_strip.show()
+            self.activate(ws)
+            self.status_text()
             self.draw_profiles()
-            self.show_page(1)
-            self.work_title.setText(p["name"])
-            self.work_title.setToolTip(p["name"])
-            self.work_monitor.hide()
-            self.compare.setChecked(False)
-            self.address_hint.setText(
-                f"●  SFTP    /    {p['user']}@{p['host']}   ·   {p['port']}"
-            )
-            self.address_hint.setToolTip(self.address_hint.text())
-            self.work_note.setText(
-                "Unfinished transfers saved. Open Transfers to resume."
-                if self.unfinished(p)
-                else "Drag between panes or drop files from Explorer on the remote side."
-            )
-            for pane in (self.local, self.remote):
-                pane.path = ""
-                pane.address.clear()
-                pane.all = []
-                pane.model.differences = None
-                pane.clear_filter()
-                pane.render()
-            self.remote_home = home
-            remembered = self.settings.get("last_local:" + p["id"])
-            self.browse(self.local, remembered or download_dir())
-            self.browse(
-                self.remote,
-                p["remote"] or self.settings.get("last_remote:" + p["id"]) or home,
-            )
-            self.local.table.setFocus()
+            ws.start()
 
         def failed(e):
             self.connecting = False
             self.draw_profiles()
-            self.status.setText("○  Disconnected")
+            self.status_text()
             if not isinstance(e, InterruptedError):
                 self.alert(e)
 
         self.background(connect, ok, failed)
 
     def disconnect(self):
-        if not self.session:
-            return True
-        if self.batch and self.batch.thread.is_alive():
+        if self.current:
+            return self.close_tab(self.workspaces.index(self.current))
+        return True
+
+    def close_tab(self, index):
+        if not 0 <= index < len(self.workspaces):
+            return False
+        ws = self.workspaces[index]
+        owned = {key for key, owner in self.owners.items() if owner is ws}
+        pending = any(
+            j["id"] in owned and j["status"] == "Queued" for j in self.store.jobs()
+        )
+        if pending or (ws.batch and ws.batch.thread.is_alive()):
             if (
                 QMessageBox.question(
-                    self, "Pause transfer", "Pause the active transfer and disconnect?"
+                    self,
+                    "Pause transfers",
+                    f"Pause transfers in {ws.name} and close this tab? Other connections will stay open.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
                 )
                 != QMessageBox.Yes
             ):
                 return False
-            self.batch.pause()
-        pid = self.session.profile["id"]
         with self.store.write() as db:
-            db.execute(
-                "UPDATE jobs SET status='Paused' WHERE profile=? AND status='Queued'",
-                (pid,),
+            db.executemany(
+                "UPDATE jobs SET status='Paused' WHERE id=? AND status='Queued'",
+                [(key,) for key in owned],
             )
-        self.session.close()
-        self.session = None
-        self.status.setStyleSheet("")
-        self.status.setText("○  Disconnected")
-        self.show_page(0)
+        for key in owned:
+            self.owners.pop(key)
+        if ws.batch:
+            ws.batch.pause()
+        ws.session.close()
+        ws.session = None
+        with QSignalBlocker(self.tabs):
+            self.tabs.removeTab(index)
+        self.workspaces.remove(ws)
+        self.pages.removeWidget(ws)
+        if ws.batch and ws.batch.thread.is_alive():
+            self.retiring.append(ws)
+        else:
+            ws.deleteLater()
+        if ws is self.follow:
+            self.follow = None
+            self.monitor_job = None
+        if ws in self.monitored:
+            self.monitored = []
+            self.picker.clear()
+        if ws is self.current:
+            self.current = (
+                self.workspaces[self.tabs.currentIndex()] if self.workspaces else None
+            )
+            if self.current:
+                self.pages.setCurrentWidget(self.current)
+        self.tab_strip.setVisible(bool(self.workspaces))
+        self.status_text()
+        self.show_page(self.stack.currentIndex())
         self.draw_profiles()
-        return True
-
-    def browse(self, p, path):
-        if not self.session:
-            return
-        s = self.session
-        p.seq += 1
-        seq = p.seq
-        previous = p.path
-        p.busy = True
-        p.note.setText("Reading folder…")
-        self.selection()
-
-        def read():
-            if p.local:
-                target = os.path.realpath(
-                    os.path.join(previous or download_dir(), os.path.expanduser(path))
-                )
-                rows = list(Endpoint().list(target))
-            else:
-                with s.channel() as ch:
-                    target = ch.normalize(
-                        self.remote_home
-                        if path == "."
-                        else posixpath.join(previous or self.remote_home, path)
-                    )
-                    rows = list(Endpoint(ch).list(target))
-            rows.sort(key=lambda r: (r[1] != "folder", r[0].casefold(), r[0]))
-            return target, rows
-
-        def current():
-            return self.session is s and seq == p.seq
-
-        def ok(result):
-            if current():
-                p.busy = False
-                p.path, p.all = result
-                p.address.setText(p.path)
-                p.hidden = self.dotfiles.isChecked()
-                if previous and previous != p.path:
-                    p.clear_filter()
-                if self.compare.isChecked():
-                    self.compare_folders()
-                else:
-                    p.render()
-                self.selection()
-                setting = ("last_local:" if p.local else "last_remote:") + s.profile[
-                    "id"
-                ]
-                self.settings[setting] = p.path
-                self.store.save("settings", setting, p.path)
-
-        def fail(e):
-            if current():
-                p.busy = False
-                p.address.setText(p.path)
-                self.selection()
-                p.note.setText("Could not open folder")
-                if not previous and not p.local and path != self.remote_home:
-                    self.browse(p, self.remote_home)
-                    self.work_note.setText(
-                        "Saved folder unavailable. Opened the server home folder."
-                    )
-                    return
-                if not previous and p.local and path != download_dir():
-                    self.browse(p, download_dir())
-                    self.work_note.setText(
-                        "Saved folder unavailable. Opened the default local folder."
-                    )
-                    return
-                self.alert(e)
-
-        self.background(read, ok, fail)
-
-    def compare_folders(self):
-        for p, other in ((self.local, self.remote), (self.remote, self.local)):
-            p.model.differences = (
-                compare_entries(p.all, other.all, p.local)
-                if self.compare.isChecked()
-                else None
-            )
-            p.render()
-        self.selection()
-
-    def change_name(self, pane, rename):
-        session, root, seq = self.session, pane.path, pane.seq
-        if not session or not root or pane.busy or pane.address.text() != root:
-            return
-        chosen = pane.chosen()
-        if rename and (len(chosen) != 1 or chosen[0][1] not in ("file", "folder")):
-            return
-        old = chosen[0][0] if rename else ""
-        name, ok = QInputDialog.getText(
-            self,
-            "Rename" if rename else "New folder",
-            "New name" if rename else "Folder name",
-            text=old,
-        )
-        if not ok or session is not self.session or seq != pane.seq or name == old:
-            return
-
-        def edit():
-            (windows_name if pane.local else safe_name)(name)
-            target = pane.paths.join(root, name)
-            with nullcontext(None) if pane.local else session.channel() as ch:
-                if rename:
-                    source = pane.paths.join(root, old)
-                    if Endpoint(ch).existing(target):
-                        raise FileExistsError("That name is already in use.")
-                    (os.rename if pane.local else ch.rename)(source, target)
-                else:
-                    (os.mkdir if pane.local else ch.mkdir)(target)
-
-        def refresh(_):
-            if session is self.session and seq == pane.seq:
-                self.browse(pane, root)
-
-        self.background(edit, refresh)
-
-    def explorer_upload(self, paths):
-        session, remote = self.session, self.remote.path
-        if (
-            not session
-            or self.remote.busy
-            or not remote
-            or not paths
-            or self.remote.address.text() != remote
-        ):
-            return
-
-        def collect():
-            groups = defaultdict(list)
-            for path in dict.fromkeys(paths):
-                root, name = os.path.split(path)
-                if not name or not os.path.isabs(path):
-                    raise ValueError("Drop files or folders, not entire drives.")
-                info = os.lstat(path)
-                if kind(info) not in ("folder", "file"):
-                    raise ValueError(
-                        f"Links and special files are unsupported. Check {name}."
-                    )
-                groups[os.path.realpath(root)].append((name, kind(info), info.st_size))
-            return groups
-
-        def send(groups):
-            if session is not self.session:
-                return
-            for folder, items in groups.items():
-                self.store.add(
-                    session.profile["id"], "Upload", folder, remote, items, "ask"
-                )
-            self.tick()
-
-        self.background(collect, send)
-
-    def pause_current(self):
-        if self.batch and self.batch.session is self.session:
-            self.batch.pause()
-            self.pause_button.setEnabled(False)
-
-    def toggle_hidden(self, on):
-        self.settings["hidden"] = on
-        self.store.save("settings", "hidden", on)
-        for p in (self.local, self.remote):
-            p.hidden = on
-            p.render()
-
-    def selection(self):
-        if not hasattr(self, "remote"):
-            return
-        ready = bool(
-            self.session
-            and self.local.path
-            and self.remote.path
-            and not self.local.busy
-            and not self.remote.busy
-            and self.local.address.text() == self.local.path
-            and self.remote.address.text() == self.remote.path
-        )
-        self.compare.setEnabled(ready)
-        self.remote.table.accepts_files = bool(
-            self.session
-            and self.remote.path
-            and not self.remote.busy
-            and self.remote.address.text() == self.remote.path
-        )
-        for p in (self.local, self.remote):
-            p.summary()
-            p.transfer.setEnabled(ready and bool(p.chosen()))
-
-    def enqueue(self, p):
-        if not self.session or not p.transfer.isEnabled():
-            return
-        entries = p.chosen()
-        if not entries or not self.local.path or not self.remote.path:
-            return
-        dest = self.remote if p.local else self.local
-        direction = "Upload" if p.local else "Download"
-        self.store.add(
-            self.session.profile["id"],
-            direction,
-            p.path,
-            dest.path,
-            entries,
-            "ask",
-        )
-        self.work_note.setText(f"{direction} queued. Open Transfers to see progress.")
         self.tick()
-
-    def ask_conflict(self, batch, path, source, target):
-        def prompt():
-            if self.closing or self.session is not batch.session or batch.stop.is_set():
-                return None
-            dlg = ConflictDialog(self, batch.job["direction"], path, source, target)
-            guard = QTimer(dlg)
-            guard.timeout.connect(
-                lambda: dlg.reject() if batch.stop.is_set() or self.closing else None
-            )
-            guard.start(200)
-            choice = dlg.choice()
-            guard.stop()
-            dlg.deleteLater()
-            return choice
-
-        return self.bridge.request(prompt)
-
-    def permissions(self, pane):
-        entries = pane.chosen()
-        session, folder, sequence = self.session, pane.path, pane.seq
-        if not session or pane.local or not entries or pane.busy:
-            return
-        paths = [(posixpath.join(folder, name), typ) for name, typ, _ in entries]
-
-        def inspect(path, typ, endpoint):
-            mode = endpoint.stat(path).st_mode
-            if not (
-                (typ == "folder" and stat.S_ISDIR(mode))
-                or (typ == "file" and stat.S_ISREG(mode))
-            ):
-                raise ValueError(f"Item changed type: {path}")
-            return mode
-
-        def read():
-            with session.channel() as ch:
-                endpoint = Endpoint(ch)
-                return [inspect(path, typ, endpoint) for path, typ in paths]
-
-        def edit(modes):
-            if self.session is not session or pane.seq != sequence:
-                return
-            title = (
-                entries[0][0]
-                if len(entries) == 1
-                else count_text(len(entries), "selected item")
-            )
-            dlg = PermissionDialog(self, title, modes)
-            if not dlg.exec_() or self.session is not session:
-                return
-            mode = int(dlg.mode.text(), 8)
-
-            def apply():
-                with session.channel() as ch:
-                    endpoint = Endpoint(ch)
-                    for i, (path, typ) in enumerate(paths):
-                        try:
-                            inspect(path, typ, endpoint)
-                            ch.chmod(path, mode)
-                        except Exception as error:
-                            raise ValueError(
-                                f"Updated {i} of {len(paths)} items. {path}: {describe(error)}"
-                            ) from error
-
-            def complete(_):
-                if self.session is session and pane.seq == sequence:
-                    pane.note.setText(f"Permissions set to {mode:03o} · {title}")
-
-            self.background(apply, complete)
-
-        self.background(read, edit)
-
-    def progress_text(self, job, active, workspace=False):
-        counts = self.store.progress(job["id"], active)
-        text = (
-            f"{counts['copied']:,}/{counts['files']:,} files   ·   "
-            f"{fmt(counts['transferred'])} / {fmt(counts['size'])}"
-        )
-        if counts["discovering"]:
-            text += (
-                "   ·   Scanning and transferring…"
-                if active
-                else "   ·   Scanning folders…"
-            )
-        if counts["skipped"]:
-            text += f"   ·   {counts['skipped']:,} skipped"
-        if counts["failed"]:
-            text += f"   ·   {counts['failed']:,} failed"
-        if workspace:
-            size = counts["size"]
-            self.progress.setValue(
-                int(1000 * counts["transferred"] / size) if size else 0
-            )
-            remaining = size - counts["transferred"]
-            if size and not counts["discovering"]:
-                text = f"{int(100 * counts['transferred'] / size)}%   ·   " + text
-            if not counts["discovering"] and remaining > 0 and self.series.rate > 0:
-                seconds = round(remaining / self.series.rate)
-                if seconds >= 2:
-                    estimate = (
-                        f"{seconds}s"
-                        if seconds < 60
-                        else f"{seconds // 60}m {seconds % 60:02d}s"
-                    )
-                    text += f"   ·   ~{estimate} left"
-        return text
+        return True
 
     def preferences(self):
         if self.prefs.edit():
@@ -1090,61 +855,23 @@ class Window(QMainWindow):
             self.show_page(0)
             self.raise_()
             self.activateWindow()
-        if self.batch and not self.batch.thread.is_alive():
-            finished = self.batch
-            self.batch = None
-            self.pause_button.hide()
-            self.progress.hide()
-            _, total = finished.snapshot()
-            self.series.sample(finished.finished_at, total, {}, finished=True)
-            self.lanes.set_files(finished.activity(), finished.finished_at, False)
-            outcome = finished.outcome or "Stopped"
-            self.render_monitor(finished, outcome)
-            if self.session and self.session is finished.session:
-                pane = (
-                    self.local
-                    if finished.job["direction"] == "Download"
-                    else self.remote
-                )
-                if pane.path == finished.job["dst"] and not pane.busy:
-                    self.browse(pane, pane.path)
-                self.work_note.setText(
-                    outcome + "   ·   " + self.progress_text(finished.job, {})
-                )
+        for ws in self.retiring[:]:
+            if not ws.batch.thread.is_alive():
+                self.retiring.remove(ws)
+                ws.deleteLater()
         jobs = self.store.jobs()
-        if self.session and not self.batch:
-            nextjob = next(
-                (
-                    j
-                    for j in reversed(jobs)
-                    if j["profile"] == self.session.profile["id"]
-                    and j["status"] == "Queued"
-                ),
-                None,
-            )
-            if nextjob:
-                self.batch = Batch(
-                    self.store,
-                    self.session,
-                    nextjob,
-                    self.settings.get("parallel", 4),
-                    self.conflicts,
-                )
-                self.series.reset(time.monotonic())
-                self.pause_button.setEnabled(True)
-                self.batch.thread.start()
-        if self.batch:
-            now = time.monotonic()
-            active, total = self.batch.snapshot()
-            self.series.sample(now, total, active)
-            self.render_monitor(self.batch, "")
-            self.lanes.set_files(
-                self.batch.activity(), now, self.settings.get("motion", True)
-            )
-            if self.session is self.batch.session:
-                self.pause_button.show()
-                self.progress.setVisible(self.width() > 1100)
-                self.work_note.setText(self.progress_text(self.batch.job, active, True))
+        waiting = {}
+        for job in jobs:
+            if job["status"] == "Queued":
+                waiting[self.owners.get(job["id"])] = job
+        for index, ws in enumerate(self.workspaces):
+            # If the worker has started but hasn't published Running yet,
+            # never pick the same id from a stale database snapshot.
+            nextjob = waiting.get(ws)
+            if nextjob and ws.batch and ws.batch.job["id"] == nextjob["id"]:
+                nextjob = None
+            ws.advance(nextjob, parallel_limit(self.settings))
+            self.update_tab(index, ws)
         n = sum(j["status"] not in ("Complete",) for j in jobs)
         self.nav[2].setText(
             ""
@@ -1154,17 +881,63 @@ class Window(QMainWindow):
         if self.stack.currentIndex() == 2:
             self.draw_queue()
 
-    def render_monitor(self, batch, outcome):
-        self.monitor_job = batch.job["id"]
-        self.queue_monitor.display(
-            batch.job["direction"], outcome, self.settings.get("motion", True)
+    def update_tab(self, index, ws):
+        text = ws.name
+        tip = f"{ws.name}  ·  {ws.profile['user']}@{ws.profile['host']}  ·  {ws.profile['port']}"
+        if ws.batch:
+            text += "    " + fmt(int(ws.series.rate)) + "/s"
+            tip += "\n" + ws.summary
+        elif ws.outcome in ("Paused", "Needs attention"):
+            text += "   ·   " + ws.outcome
+        symbol = (
+            ("down" if ws.direction == "Download" else "up") if ws.batch else "server"
         )
-        if self.session is batch.session:
-            self.work_monitor.display(
-                batch.job["direction"], outcome, self.settings.get("motion", True)
+        if self.tabs.tabData(index) != symbol:
+            self.tabs.setTabIcon(
+                index, icon(symbol, "#8ee0ca" if symbol == "down" else LILAC)
             )
-        else:
-            self.work_monitor.hide()
+            self.tabs.setTabData(index, symbol)
+        text = text.replace("&", "&&")
+        if self.tabs.tabText(index) != text:
+            self.tabs.setTabText(index, text)
+        self.tabs.setTabToolTip(index, tip)
+
+    def show_transfers(self, ws):
+        self.follow = ws
+        self.show_page(2)
+
+    def choose_monitor(self, index):
+        if 0 <= index < len(self.monitored):
+            self.follow = self.monitored[index]
+            self.draw_queue()
+
+    def refresh_monitor(self):
+        available = [ws for ws in self.workspaces if ws.monitor_job]
+        if self.follow not in available:
+            self.follow = next((ws for ws in available if ws.batch), None)
+            if not self.follow and available:
+                self.follow = available[-1]
+        with QSignalBlocker(self.picker):
+            if self.monitored != available:
+                self.monitored = available
+                self.picker.clear()
+                self.picker.addItems([ws.name for ws in available])
+            self.picker.setVisible(bool(available))
+            if self.follow:
+                self.picker.setCurrentIndex(available.index(self.follow))
+        if not self.follow:
+            if not self.monitor_job:
+                self.queue_monitor.hide()
+                self.lanes.hide()
+            return
+        restore = self.queue_monitor.isHidden()
+        if self.monitor_job != self.follow.monitor_job:
+            self.lanes.set_files({}, time.monotonic(), False)
+            self.lanes.scroll.setValue(0)
+        self.monitor_job = self.follow.monitor_job
+        self.follow.display(self.queue_monitor, self.lanes)
+        if restore:
+            self.queue_split.restore_layout()
 
     def clear_history(self, job_id=None):
         with self.store.write() as db:
@@ -1174,41 +947,47 @@ class Window(QMainWindow):
                 db.execute(
                     "DELETE FROM jobs WHERE id=? AND status='Complete'", (job_id,)
                 )
-        if self.monitor_job and not any(
-            job["id"] == self.monitor_job for job in self.store.jobs()
-        ):
+        existing = {j["id"] for j in self.store.jobs()}
+        for key in set(self.owners) - existing:
+            self.owners.pop(key)
+        for ws in self.workspaces:
+            if ws.monitor_job and ws.monitor_job not in existing:
+                ws.clear_monitor()
+        if self.monitor_job not in existing:
             self.monitor_job = None
-            self.queue_monitor.hide()
-            self.work_monitor.hide()
-            self.lanes.hide()
         self.draw_queue()
 
     def action(self, job):
-        state = job["status"]
         id_ = job["id"]
-        if self.batch and self.batch.job["id"] == id_ and self.batch.thread.is_alive():
-            self.batch.pause()
+        row = next((j for j in self.store.jobs() if j["id"] == id_), None)
+        if not row:
+            return
+        state = row["status"]
+        ws = self.owners.get(id_)
+        if ws and ws.batch and ws.batch.job["id"] == id_ and ws.batch.thread.is_alive():
+            ws.batch.pause()
         elif state == "Queued":
             self.store.status(id_, "Paused")
         elif state in ("Paused", "Needs attention"):
-            if not self.session or self.session.profile["id"] != job["profile"]:
-                self.alert(
-                    "Connect to "
-                    + self.profiles.get(job["profile"], {}).get(
-                        "name", "the saved server"
-                    )
-                    + " first, then resume this transfer."
-                )
+            # A disconnected or restored job can move only to the same saved site.
+            if any(tab.batch.job["id"] == id_ for tab in self.retiring):
                 return
+            choices = self.open_for(job["profile"])
+            if not choices:
+                name = self.profiles.get(job["profile"], {}).get(
+                    "name", "the saved server"
+                )
+                self.alert(f"Connect to {name} first, then resume this transfer.")
+                return
+            if ws not in choices:
+                ws = self.current if self.current in choices else choices[0]
+            self.owners[id_] = ws
             self.store.retry(id_)
         self.tick()
 
     def remove_job(self, j):
-        if (
-            self.batch
-            and self.batch.job["id"] == j["id"]
-            and self.batch.thread.is_alive()
-        ):
+        ws = self.owners.get(j["id"])
+        if ws and ws.batch and ws.batch.job["id"] == j["id"]:
             return
         if (
             QMessageBox.question(
@@ -1219,47 +998,47 @@ class Window(QMainWindow):
             == QMessageBox.Yes
         ):
             with self.store.write() as db:
-                db.execute("DELETE FROM jobs WHERE id=?", (j["id"],))
+                db.execute(
+                    "DELETE FROM jobs WHERE id=? AND status IN ('Paused','Needs attention')",
+                    (j["id"],),
+                )
+            self.owners.pop(j["id"], None)
+            if ws and ws.monitor_job == j["id"]:
+                ws.clear_monitor()
             self.draw_queue()
 
     def details(self, j):
-        errs = self.store.errors(j["id"])
-        text = "\n".join(e["rel"] + " — " + e["error"] for e in errs)
-        dlg = QMessageBox(self)
-        dlg.setWindowTitle("Transfer details")
-        dlg.setTextFormat(Qt.PlainText)
-        dlg.setText(j["title"])
         nm = self.profiles.get(j["profile"], {}).get("name", "Removed connection")
         rule = next(
             (row["policy"] for row in self.store.jobs() if row["id"] == j["id"]),
             j["policy"],
         )
         policy = POLICIES.get(rule, "Ask on conflict")
-        if (
-            rule == "ask"
-            and self.session
-            and self.session.profile["id"] == j["profile"]
-            and self.conflicts
-            and self.conflicts.session_rule
-        ):
-            policy = POLICIES[self.conflicts.session_rule] + " (this session)"
-        msg = f"{j['direction']} · {nm}\nFrom {j['src']}\nTo {j['dst']}\nExisting files: {policy}"
-        dlg.setInformativeText(msg)
-        if text:
-            dlg.setDetailedText(text)
-        dlg.exec_()
+        ws = self.owners.get(j["id"])
+        if ws:
+            nm = ws.name
+            if rule == "ask" and ws.conflicts.session_rule:
+                policy = POLICIES[ws.conflicts.session_rule] + " (this session)"
+
+        def activity():
+            if ws and ws.batch and ws.batch.job["id"] == j["id"]:
+                return ws.batch.activity()
+            return {}
+
+        TransferDetails(self, self.store, j, nm, policy, activity).exec_()
 
     def draw_queue(self):
+        self.refresh_monitor()
         jobs = self.store.jobs()
         self.clear_done.setEnabled(any(j["status"] == "Complete" for j in jobs))
         if self.failed_only.isChecked():
             jobs = [j for j in jobs if self.store.errors(j["id"])]
         self.queue_top.setText(
-            f"{count_text(len(jobs), 'batch', 'batches')}  /  {self.settings.get('parallel', 4)} parallel files"
+            f"{count_text(len(jobs), 'batch', 'batches')}  /  {parallel_limit(self.settings)} files per tab"
         )
         signature = (
             self.failed_only.isChecked(),
-            tuple((j["id"], j["status"]) for j in jobs),
+            tuple((j["id"], j["status"], self.owners.get(j["id"])) for j in jobs),
         )
         if signature != self.queue_key:
             self.queue_key = signature
@@ -1292,6 +1071,11 @@ class Window(QMainWindow):
                 row.addWidget(
                     label(j["status"], "mint" if j["status"] == "Complete" else "micro")
                 )
+                ws = self.owners.get(j["id"])
+                if ws and j["status"] == "Running":
+                    row.addWidget(
+                        button("Watch", lambda ws=ws: self.show_transfers(ws))
+                    )
                 row.addWidget(button("Details", lambda j=j: self.details(j)))
                 if j["status"] == "Complete":
                     dismiss = button("×", lambda j=j: self.clear_history(j["id"]))
@@ -1327,7 +1111,16 @@ class Window(QMainWindow):
                 p = self.profiles.get(j["profile"], {}).get(
                     "name", "Removed connection"
                 )
-                col.addWidget(label(f"{j['direction']}  ·  {p}", "micro"))
+                dest = j["dst"]
+                if len(dest) > 64:
+                    dest = "…" + dest[-60:]
+                route = label(
+                    f"{j['direction']}  ·  {ws.name if ws else p}    →    {dest}",
+                    "micro",
+                )
+                route.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                route.setToolTip(f"From {j['src']}\nTo {j['dst']}")
+                col.addWidget(route)
                 errors = self.store.errors(j["id"])
                 if errors:
                     first = errors[0]
@@ -1340,43 +1133,56 @@ class Window(QMainWindow):
                 self.queue_widgets[j["id"]] = status
                 self.queue_cards.addWidget(w)
                 self.update_summary(j)
-        if self.batch and self.batch.job["id"] in self.queue_widgets:
-            self.update_summary(self.batch.job)
+        for ws in self.workspaces:
+            if ws.batch and ws.batch.job["id"] in self.queue_widgets:
+                self.update_summary(ws.batch.job)
 
     def update_summary(self, j):
-        active = (
-            self.series.active if self.batch and self.batch.job["id"] == j["id"] else {}
-        )
-        self.queue_widgets[j["id"]].setText(self.progress_text(j, active))
+        ws = self.owners.get(j["id"])
+        if ws and ws.batch and ws.batch.job["id"] == j["id"]:
+            text = ws.summary
+            live = [row[0] for row in ws.activity.values() if row[3] == "working"]
+            if live:
+                text += f"\n{fmt(int(ws.series.rate))}/s   ·   {len(live)} active   ·   {live[0]}"
+            elif ws.scanning:
+                text += f"\nScanning   ·   {ws.scanning}"
+        else:
+            text = progress_text(self.store, j, {})
+        self.queue_widgets[j["id"]].setText(text)
 
     def closeEvent(self, event):
         if self.connecting:
             self.alert("Finish or cancel the connection prompt before closing.")
             event.ignore()
             return
-        if self.batch and self.batch.thread.is_alive():
+        tabs = self.workspaces + self.retiring
+        running = [ws for ws in tabs if ws.batch and ws.batch.thread.is_alive()]
+        if running and not self.closing:
             if (
-                not self.closing
-                and QMessageBox.question(
+                QMessageBox.question(
                     self,
                     "Pause and quit",
-                    "Pause the transfer and close PORT22? You can resume the queue next time.",
+                    "Pause transfers in all tabs and close PORT22? You can resume the queues next time.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
                 )
                 != QMessageBox.Yes
             ):
                 event.ignore()
                 return
+        if not self.closing:
             self.closing = True
-            self.batch.pause()
-            if self.session:
-                self.session.close()
+            self.timer.stop()
+            self.prefs.discard()
+            for ws in tabs:
+                if ws.batch:
+                    ws.batch.pause()
+            for ws in self.workspaces:
+                ws.session.close()
+        if running:
             event.ignore()
-            QTimer.singleShot(200, self.close)
+            QTimer.singleShot(150, self.close)
             return
-        self.closing = True
-        self.prefs.discard()
-        if self.session:
-            self.session.close()
         event.accept()
 
 

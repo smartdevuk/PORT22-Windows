@@ -16,6 +16,14 @@ In Capterra’s October 2026 snapshots, [FileZilla](https://www.capterra.com/p/2
 
 The [original PORT22](https://github.com/smartdevuk/PORT22#transfer-files) already combines a live 12-second trace, directional markers and per-file progress. Keep the graph driven by actual bytes, with readable rates and a reduced-motion option. Separate the current rate from the last batch average. Distinguish **Resume batch** from **Restart file** so people know how much work remains.
 
+## What passed in the Windows 1.1.0 build
+
+All 82 automated tests passed on Windows x64. With a local SFTP server, 20 different files had a read in progress at the same time on one connection. A second server configuration allowed only three channels. In both tests all 25 files matched their sources byte for byte. This checks concurrency and correctness. Throughput depends on the server, network and storage.
+
+The multi-tab tests used two independent servers, then two connections to the same saved site. Files moved on both tabs at once. Pausing, resuming or closing one tab left the other transfer running. Separate tests covered simultaneous copies to the same path, saved panel sizes, live activity and file searches.
+
+All 231 application files matched between the installer and portable ZIP. The extracted app passed startup and second-instance checks using a temporary profile. Another 39 checks exercised modules from the packaged executable with the build environment's interpreter.
+
 ## What passed in the Windows 1.0.0 build
 
 On a Windows x64 desktop, 49 automated tests passed with a temporary SFTP server bound to the loopback interface. The large round trip matched SHA-256 hashes after uploading and downloading 1,000 files. Additional tests covered interrupted uploads and downloads, forced process exits, a changed source, changed host keys, short reads, rejected writes, a single-channel server and conflicts during the final rename. The SSH agent test used a simulated agent. The desktop tests exercised folder bookmarks, filtering, Explorer-style drops and the guard against copying while editing a path.

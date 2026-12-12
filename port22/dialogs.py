@@ -253,3 +253,225 @@ class QueueDialog(QDialog):
         self.feedback.setText(message)
         self.feedback.show()
         self.refresh()
+
+
+class TransferDetails(QDialog):
+    """Inspect one batch without loading the entire discovered tree into Qt."""
+
+    PAGE = 80
+    FILTERS = {
+        "Active": "working",
+        "All": "",
+        "Waiting": "ready",
+        "Completed": "done",
+        "Failed": "failed",
+        "Skipped": "skipped",
+        "Removed": "removed",
+    }
+
+    def __init__(self, parent, store, job, name, policy, activity):
+        super().__init__(parent)
+        self.store, self.job, self.activity = store, job, activity
+        self.status = job["status"]
+        self.offset = 0
+        self.ids = []
+        self.setWindowTitle("Transfer details")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setSizeGripEnabled(True)
+        self.resize(760, 458)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+        top = QHBoxLayout()
+        top.addWidget(self.line(f"{job['direction']}   ·   {name}", "h2"), 1)
+        self.badge = label("", "mint")
+        top.addWidget(self.badge)
+        layout.addLayout(top)
+        for caption, value in (
+            ("From", job["src"]),
+            ("To", job["dst"]),
+            ("Existing files", policy),
+        ):
+            row = QHBoxLayout()
+            key = label(caption, "muted")
+            key.setFixedWidth(90)
+            row.addWidget(key)
+            row.addWidget(self.line(value, "micro"), 1)
+            layout.addLayout(row)
+
+        self.filter = QComboBox()
+        self.filter.addItems(self.FILTERS.keys())
+        self.filter.setAccessibleName("Transfer state")
+        self.filter.setMinimumWidth(126)
+        self.filter.setCurrentText(
+            "Active"
+            if self.status == "Running"
+            else "Failed"
+            if self.status == "Needs attention"
+            else "All"
+        )
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Find a file or folder…")
+        self.search.setClearButtonEnabled(True)
+        filters = QHBoxLayout()
+        filters.addWidget(self.filter)
+        filters.addWidget(self.search, 1)
+        layout.addLayout(filters)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(
+            ["Path", "Type", "State", "Progress", "Error"]
+        )
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setTextElideMode(Qt.ElideLeft)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
+        for col, width in enumerate((66, 91, 201, 165), 1):
+            self.table.setColumnWidth(col, width)
+        layout.addWidget(self.table, 1)
+        self.error = self.line("", "warning")
+        self.error.hide()
+        layout.addWidget(self.error)
+        self.table.itemSelectionChanged.connect(self.show_error)
+        footer = QHBoxLayout()
+        self.prev = button("Previous", lambda: self.page(-1))
+        self.next = button("Next", lambda: self.page(1))
+        self.note = label("", "muted")
+        for control in (self.prev, self.next, self.note):
+            footer.addWidget(control)
+        footer.addStretch()
+        footer.addWidget(button("Close", self.accept))
+        layout.addLayout(footer)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.timeout.connect(self.reset_page)
+        self.search.textChanged.connect(lambda: self.search_timer.start(180))
+        self.filter.currentIndexChanged.connect(self.reset_page)
+        self.finished.connect(self.timer.stop)
+        self.finished.connect(self.search_timer.stop)
+        self.refresh()
+
+    @staticmethod
+    def tooltip(text):
+        from html import escape
+
+        return f"<qt>{escape(text)}</qt>"
+
+    def line(self, text, style):
+        from PyQt5.QtWidgets import QSizePolicy
+
+        item = label(text, style)
+        item.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        item.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        item.setToolTip(self.tooltip(text))
+        return item
+
+    def reset_page(self):
+        self.offset = 0
+        self.refresh()
+
+    def page(self, step):
+        self.offset = max(0, self.offset + step * self.PAGE)
+        self.refresh()
+
+    def refresh(self):
+        if self.search_timer.isActive():
+            return
+        jobs = self.store.rows("SELECT status FROM jobs WHERE id=?", (self.job["id"],))
+        if not jobs:
+            self.reject()
+            return
+        status = jobs[0]["status"]
+        if (
+            self.status == "Running"
+            and status != "Running"
+            and self.filter.currentText() == "Active"
+        ):
+            self.filter.blockSignals(True)
+            self.filter.setCurrentText(
+                "Failed" if status == "Needs attention" else "All"
+            )
+            self.filter.blockSignals(False)
+            self.offset = 0
+        self.status = status
+        self.badge.setText(status)
+        state = self.FILTERS[self.filter.currentText()]
+        args = [self.job["id"]]
+        sql = "SELECT id,rel,kind,state,size,error FROM entries WHERE job=?"
+        if state:
+            sql += " AND state=?"
+            args.append(state)
+        if self.search.text():
+            sql += " AND instr(lower(rel),lower(?))>0"
+            args.append(self.search.text())
+        # Each ordering matches an existing index. One lookahead replaces COUNT(*).
+        sql += " ORDER BY id" if state else " ORDER BY rel"
+        rows = self.store.rows(
+            sql + " LIMIT ? OFFSET ?", (*args, self.PAGE + 1, self.offset)
+        )
+        if not rows and self.offset:
+            self.reset_page()
+            return
+        self.prev.setEnabled(self.offset > 0)
+        self.next.setEnabled(len(rows) > self.PAGE)
+        rows = rows[: self.PAGE]
+        self.note.setText(
+            f"Items {self.offset + 1:,}–{self.offset + len(rows):,}"
+            if rows
+            else "No matching paths"
+        )
+        self.render(rows, self.activity() if status == "Running" else {})
+        if status in ("Running", "Queued"):
+            self.timer.start(600 if state == "working" else 1800)
+        else:
+            self.timer.stop()
+
+    def render(self, rows, activity):
+        ids = [entry["id"] for entry in rows]
+        if ids != self.ids:
+            self.table.clearSelection()
+            self.table.setRowCount(len(rows))
+            self.ids = ids
+        self.table.setColumnHidden(4, not any(r["error"] for r in rows))
+        for i, entry in enumerate(rows):
+            kind, state, size = entry["kind"], entry["state"], entry["size"]
+            status = {"ready": "Waiting", "done": "Completed"}.get(
+                state, state.capitalize()
+            )
+            amount = fmt(size) if kind == "file" else "—"
+            if kind == "folder":
+                status = {"working": "Scanning", "done": "Scanned"}.get(state, status)
+            elif kind == "file" and state == "working":
+                status = "Copying"
+                live = activity.get(entry["id"])
+                if live:
+                    _, offset, total, phase = live
+                    percent = int(offset * 100 / total) if total else 0
+                    amount = f"{percent}%  ·  {fmt(offset)} / {fmt(total)}"
+                    if phase == "retry":
+                        status = "Retrying"
+            elif kind == "file" and state == "done":
+                amount = "100%  ·  " + amount
+            for col, text in enumerate(
+                (entry["rel"], kind.capitalize(), status, amount, entry["error"])
+            ):
+                cell = self.table.item(i, col)
+                if cell is None:
+                    cell = QTableWidgetItem()
+                    self.table.setItem(i, col, cell)
+                if cell.text() != text:
+                    cell.setText(text)
+                    cell.setToolTip(self.tooltip(text))
+        self.show_error()
+
+    def show_error(self):
+        selected = self.table.selectedItems()
+        text = selected[4].text() if len(selected) == 5 else ""
+        self.error.setText(text)
+        self.error.setToolTip(self.tooltip(text))
+        self.error.setVisible(bool(text))

@@ -31,6 +31,11 @@ QToolTip {color:#f5f1ff; background:#30263e; border:1px solid #635477;}
 QFrame#rail {background:#131019; border-right:1px solid #322a40;}
 QFrame#card,QFrame#pane {background:#181422; border:1px solid #393044; border-radius:10px;}
 QFrame#bar {background:#15111e; border-top:1px solid #322a40;}
+QTabBar::tab {background:#181422; color:#cec2df; padding:6px 9px; margin-right:5px; border:1px solid #40364f; border-radius:7px;}
+QTabBar::tab:selected {background:#30243f; color:#f5f1ff; border-color:#80659f;}
+QTabBar::tab:hover {background:#392b4c; border-color:#9672be;}
+QPushButton#tabClose {background:transparent; color:#cdbddd; border:0; padding:0; font-size:17px;}
+QPushButton#tabClose:hover, QPushButton#tabClose:focus {background:#65486d; color:white; border-radius:5px;}
 QLabel {background:transparent;}
 QLabel#brand {font-family:'Consolas'; font-size:23px; font-weight:700; letter-spacing:1px;}
 QLabel#h1 {font-size:25px; font-weight:700;}
